@@ -1,0 +1,17 @@
+[package]
+name = "a2dp-sink"
+description = "The A2DP sink tool's receive side: depacketizing and decoding what a source sends (SBC, SBC XQ, AAC, aptX, aptX HD, aptX LL, FastStream, Opus, Opus 05, SSC) into stereo PCM"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The Bluedroid SBC decoder (btstack-sys sbc_decoder)
+btstack-sys.workspace = true
+codec = { workspace = true, features = ["aac"] }
+fdkaac-sys = { path = "../fdkaac-sys", features = ["decoder"] }
+tracing.workspace = true
+
+[lints]
+workspace = true

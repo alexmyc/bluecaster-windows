@@ -1,0 +1,8 @@
+# The Rust version used to build BlueCaster everywhere: on developer PCs, in CI
+# and in the release workflow. rustup installs it on first use. Bump it in its
+# own pull request, not right before a release.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]

@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "adapter": {
+    "instance_id": "",
+    "restore_on_boot_if_stranded": true,
+    "allow_experimental": false,
+    "force_unsupported": false
+  },
+  "audio": {
+    "capture_mode": "app",
+    "target_app": "chrome.exe",
+    "fallback_to_system_loopback": false,
+    "preferred_codec": "ldac",
+    "ldac_quality": "hq",
+    "adaptive_bitrate": false,
+    "preferred_rate_hz": 48000,
+    "bit_depth": 24,
+    "zero_dsp_transparent": true
+  },
+  "auto_switch": {
+    "enabled": true,
+    "disconnect_debounce_secs": 4,
+    "disconnect_debounce_ms": 3500,
+    "connect_timeout_ms": 12000,
+    "reconnect_cooldown_secs": 15,
+    "poll_interval_ms": 200,
+    "dry_run": false
+  },
+  "target_headphones": [
+    {
+      "name": "Example LDAC Headphones",
+      "address": "00:11:22:33:44:55",
+      "enabled": true,
+      "preferred_codec": "ldac",
+      "notes": "Replace with your paired headphone MAC via `bluecaster-core --ldac-list-paired` and `--ldac-add-device`"
+    },
+    {
+      "name": "Example SBC-XQ Speaker",
+      "address": "00:11:22:33:44:66",
+      "enabled": true,
+      "preferred_codec": "sbcxq",
+      "notes": "SBC-only speakers use high-bitrate Dual Channel SBC-XQ"
+    }
+  ],
+  "ble_hid_devices": [
+    {
+      "name": "Example BLE Mouse",
+      "address": "00:11:22:33:44:77",
+      "address_type": "random",
+      "enabled": false
+    }
+  ]
+}
