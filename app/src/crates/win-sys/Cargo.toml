@@ -1,0 +1,89 @@
+[package]
+name = "win-sys"
+description = "Win32 APIs BlueCaster needs that no Rust library covers (unsafe allowed here)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["net"] }
+# usb_isoch.rs: the WinUSB handle of an interface claimed through nusb (the
+# vendored copy, root Cargo.toml [patch])
+nusb = "0.2.8"
+# audio_notify.rs: #[implement] names it (the version windows uses)
+windows-core = "0.62"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Devices_Radios",
+    "Foundation_Collections",
+    "Media_Control",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    # window.rs: the work area of the screen a flyout stands on
+    "Win32_Graphics_Gdi",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    # authenticode.rs: the service set-up tool checks what it copies
+    "Win32_Security_WinTrust",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    # environment.rs: the products registered with Windows Security
+    "Win32_System_SecurityCenter",
+    "Win32_System_Diagnostics_ToolHelp",
+    # session_launch.rs: CreateEnvironmentBlock; service.rs: the SCM
+    "Win32_System_Environment",
+    "Win32_System_Services",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Devices_Bluetooth",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Devices_Properties",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Usb",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    # shell.rs: a file shown selected in Explorer (item ID lists)
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Storage_FileSystem",
+    "UI",
+    "UI_ViewManagement",
+]
+
+[dev-dependencies]
+# pipe_peer.rs tests: a pipe served and opened in the test itself
+tokio = { version = "1", features = ["net", "rt", "io-util"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+# Link the Visual C++ runtime statically and enable Windows Control Flow Guard
+# (CFG) for all native Windows MSVC executables.
+#
+# Scoped explicitly by target triple so `aarch64-pc-windows-msvc` (listed in
+# `rust-toolchain.toml`) never receives x86-64-only `-C target-cpu=x86-64-v3`.
+# The cc crate follows crt-static (/MT); C/C++ build.rs scripts gate /arch:AVX2
+# on CARGO_CFG_TARGET_FEATURE and enable /guard:cf to match.
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "target-cpu=x86-64-v3",
+    "-C", "control-flow-guard=yes",
+]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "control-flow-guard=yes",
+]

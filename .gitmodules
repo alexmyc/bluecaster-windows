@@ -1,0 +1,9 @@
+[submodule "extern/libldac"]
+	path = extern/libldac
+	url = https://android.googlesource.com/platform/external/libldac
+[submodule "extern/btstack"]
+	path = extern/btstack
+	url = https://github.com/bluekitchen/btstack.git
+[submodule "extern/fdk-aac"]
+	path = extern/fdk-aac
+	url = https://github.com/mstorsjo/fdk-aac.git

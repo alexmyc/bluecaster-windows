@@ -1,0 +1,25 @@
+[package]
+name = "audio-capture"
+description = "Audio sources for BlueCaster: WASAPI loopback (system, device, application) and the test tone"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wasapi = "0.26.0"
+win-sys.workspace = true
+# remote.rs: the capture agent's audio link and control frames
+pcm-link.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+# The test signals the tone thread plays in place of the tone
+test-signal.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

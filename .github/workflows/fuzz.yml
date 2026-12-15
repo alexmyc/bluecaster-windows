@@ -1,0 +1,88 @@
+name: Weekly Parser Fuzzing
+
+on:
+  schedule:
+    # Every Sunday at 04:00 UTC
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      duration_secs:
+        description: "libFuzzer max_total_time per target (seconds)"
+        required: false
+        default: "300"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: libFuzzer (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_avdtp_negotiation
+          - fuzz_hid_descriptor
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup nightly Rust toolchain (for libFuzzer + ASan)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Cache fuzzing corpus across scheduled runs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ hashFiles('fuzz/src/**', 'fuzz/fuzz_targets/**') }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-${{ hashFiles('fuzz/src/**', 'fuzz/fuzz_targets/**') }}-
+            fuzz-corpus-${{ matrix.target }}-
+
+      - name: Run libFuzzer pass on ${{ matrix.target }}
+        id: run_fuzz
+        shell: bash
+        run: |
+          DURATION="${{ inputs.duration_secs || '300' }}"
+          mkdir -p "fuzz/corpus/${{ matrix.target }}"
+          echo "Running cargo-fuzz target '${{ matrix.target }}' for ${DURATION}s..."
+          cargo +nightly fuzz run "${{ matrix.target }}" \
+            --fuzz-dir fuzz \
+            --features libfuzzer \
+            -- -max_total_time="${DURATION}" -print_final_stats=1
+
+      - name: Summarize corpus and crash status
+        if: always()
+        shell: bash
+        run: |
+          CORPUS_DIR="fuzz/corpus/${{ matrix.target }}"
+          ART_DIR="fuzz/artifacts/${{ matrix.target }}"
+          CORPUS_COUNT=$( [ -d "$CORPUS_DIR" ] && find "$CORPUS_DIR" -type f | wc -l || echo 0 )
+          CRASH_COUNT=$( [ -d "$ART_DIR" ] && find "$ART_DIR" -type f | wc -l || echo 0 )
+          {
+            echo "### Fuzz Target: \`${{ matrix.target }}\`"
+            echo "- **Outcome:** \`${{ steps.run_fuzz.outcome }}\`"
+            echo "- **Corpus files:** ${CORPUS_COUNT}"
+            echo "- **Crash artifacts:** ${CRASH_COUNT}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
