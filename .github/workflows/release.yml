@@ -1,0 +1,189 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version label for manual dry-run packaging (e.g. v1.0.0-rc1)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Verify & Package Release (Windows x64)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository with active submodules
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+
+      - name: Resolve release version tag
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/")) {
+            $tag = "${{ github.ref_name }}"
+          } elseif (-not [string]::IsNullOrWhiteSpace("${{ inputs.tag }}")) {
+            $tag = "${{ inputs.tag }}".Trim()
+          } else {
+            $shortSha = "${{ github.sha }}".Substring(0, 7)
+            $tag = "v0.0.0-$shortSha"
+          }
+          if ($tag -notmatch '^[A-Za-z0-9._-]+$') {
+            throw "Invalid release tag format: $tag"
+          }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Resolved RELEASE_TAG=$tag"
+
+      - name: Setup Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo registry and target artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build release binaries (--locked) and verify PE hardening (CFG, ASLR, NX)
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p bluecaster-core-exe -p bluecaster-driver
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($exe in @("target\release\bluecaster-core.exe", "target\release\bluecaster-driver.exe")) {
+            if (-not (Test-Path $exe)) { throw "Missing release binary: $exe" }
+            $bytes = [System.IO.File]::ReadAllBytes($exe)
+            $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+            $magic = [BitConverter]::ToUInt16($bytes, $peOff + 24)
+            if ($magic -ne 0x20B) { throw "$exe is not PE32+ (magic=0x$($magic.ToString('X')))" }
+            $dllChars = [BitConverter]::ToUInt16($bytes, $peOff + 24 + 70)
+            $aslr = (($dllChars -band 0x0040) -ne 0)
+            $nx   = (($dllChars -band 0x0100) -ne 0)
+            $cfg  = (($dllChars -band 0x4000) -ne 0)
+            Write-Host ("{0}: DllCharacteristics=0x{1:X4} (DYNAMIC_BASE={2}, NX_COMPAT={3}, GUARD_CF={4})" -f $exe, $dllChars, $aslr, $nx, $cfg)
+            if (-not ($aslr -and $nx -and $cfg)) {
+              throw "PE hardening assertion failed for $exe (DllCharacteristics=0x$($dllChars.ToString('X4')))"
+            }
+          }
+
+      - name: Package zip archive, CycloneDX SBOM, and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:RELEASE_TAG
+          $distDir = Join-Path $PWD "dist"
+          $stageDir = Join-Path $PWD "stage_pkg"
+          if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          New-Item -ItemType Directory -Force -Path $distDir, $stageDir | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "scripts"), (Join-Path $stageDir "config") | Out-Null
+
+          # Binaries
+          Copy-Item -Path "target\release\bluecaster-core.exe" -Destination $stageDir -Force
+          Copy-Item -Path "target\release\bluecaster-driver.exe" -Destination $stageDir -Force
+
+          # Portable scripts & sanitized example configs
+          Copy-Item -Path "scripts\*" -Destination (Join-Path $stageDir "scripts") -Recurse -Force
+          Copy-Item -Path "config\*.example.json" -Destination (Join-Path $stageDir "config") -Force
+
+          # Documentation, license, and non-commercial notice files
+          foreach ($f in @("README.md", "CHANGELOG.md", "SECURITY.md", "LICENSE", "LICENSE-APACHE", "LICENSE-MIT", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.md", "NOTICE")) {
+            if (-not (Test-Path $f)) { throw "Missing required release file: $f" }
+            Copy-Item -Path $f -Destination $stageDir -Force
+          }
+
+          # Zip archive
+          $zipName = "bluecaster-$tag-windows-x64.zip"
+          $zipPath = Join-Path $distDir $zipName
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
+
+          # CycloneDX 1.5 JSON SBOM from locked cargo metadata + C/C++ submodules
+          $metaRaw = (cargo metadata --locked --format-version 1) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
+          $meta = $metaRaw | ConvertFrom-Json
+          $components = New-Object System.Collections.Generic.List[object]
+          foreach ($pkg in ($meta.packages | Sort-Object name, version)) {
+            $comp = [ordered]@{
+              type    = "library"
+              name    = $pkg.name
+              version = $pkg.version
+              purl    = ("pkg:cargo/{0}@{1}" -f $pkg.name, $pkg.version)
+            }
+            if (-not [string]::IsNullOrWhiteSpace($pkg.license)) {
+              $comp["licenses"] = @(@{ expression = $pkg.license })
+            }
+            $components.Add($comp)
+          }
+          foreach ($sub in @(
+            @{ name = "btstack"; version = "submodule"; purl = "pkg:github/bluekitchen/btstack"; license = "LicenseRef-BTstack-NonCommercial" },
+            @{ name = "libldac"; version = "submodule"; purl = "pkg:github/EHfive/ldacBT"; license = "Apache-2.0" },
+            @{ name = "fdk-aac"; version = "submodule"; purl = "pkg:github/mstorsjo/fdk-aac"; license = "LicenseRef-Fraunhofer-FDK-AAC" }
+          )) {
+            $components.Add([ordered]@{
+              type     = "library"
+              name     = $sub.name
+              version  = $sub.version
+              purl     = $sub.purl
+              licenses = @(@{ expression = $sub.license })
+            })
+          }
+          $sbom = [ordered]@{
+            bomFormat   = "CycloneDX"
+            specVersion = "1.5"
+            version     = 1
+            metadata    = [ordered]@{
+              timestamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+              component = [ordered]@{
+                type    = "application"
+                name    = "bluecaster-windows"
+                version = $tag
+                licenses = @(@{ expression = "Apache-2.0 OR MIT" })
+              }
+            }
+            components  = @($components.ToArray())
+          }
+          $sbomPath = Join-Path $distDir "sbom.json"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($sbomPath, (($sbom | ConvertTo-Json -Depth 8) + "`n"), $utf8NoBom)
+
+          # SHA256SUMS.txt
+          $sumLines = New-Object System.Collections.Generic.List[string]
+          foreach ($item in @(
+            @{ Path = $zipPath; Name = $zipName },
+            @{ Path = $sbomPath; Name = "sbom.json" },
+            @{ Path = "target\release\bluecaster-core.exe"; Name = "bluecaster-core.exe" },
+            @{ Path = "target\release\bluecaster-driver.exe"; Name = "bluecaster-driver.exe" }
+          )) {
+            $h = (Get-FileHash -LiteralPath $item.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sumLines.Add("$h  $($item.Name)")
+          }
+          $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, (($sumLines -join "`n") + "`n"), $utf8NoBom)
+
+          Write-Host "=== SHA256SUMS.txt ==="
+          Get-Content $sumsPath
+
+      - name: Publish GitHub Release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "BlueCaster for Windows ${{ env.RELEASE_TAG }}"
+          body_path: CHANGELOG.md
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/bluecaster-${{ env.RELEASE_TAG }}-windows-x64.zip
+            dist/SHA256SUMS.txt
+            dist/sbom.json

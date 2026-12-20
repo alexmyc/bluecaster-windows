@@ -1,0 +1,6 @@
+# Workspace Clippy policy: enforce crash-safe atomic persistence in production code.
+# Unit tests and build.rs scripts that write temporary fixtures may opt out locally
+# with `#[allow(clippy::disallowed_methods)]`.
+disallowed-methods = [
+    { path = "std::fs::write", reason = "Use win_sys::fs::write_atomic / write_atomic_str for crash-safe persistence in production code" },
+]

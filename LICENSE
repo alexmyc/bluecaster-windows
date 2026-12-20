@@ -1,0 +1,64 @@
+Bluetooth Hi-Fi (Windows User-Mode LDAC / AAC / SBC-XQ Fork)
+Derived from BlueCaster
+Copyright (c) 2026 Seiya Funaoka (upstream BlueCaster)
+Copyright (c) 2026 Bluetooth Hi-Fi Contributors (fork modifications)
+
+The original Rust source code in this repository is dual-licensed under either of:
+
+  * Apache License, Version 2.0 (LICENSE-APACHE or
+    http://www.apache.org/licenses/LICENSE-2.0)
+  * MIT License (LICENSE-MIT or https://opensource.org/licenses/MIT)
+
+at your option.
+
+SPDX-License-Identifier: Apache-2.0 OR MIT
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this repository by you shall be dual-licensed as above, without
+any additional terms or conditions.
+
+-------------------------------------------------------------------------------
+THIRD-PARTY DEPENDENCIES & BINARY REDISTRIBUTION RESTRICTIONS
+-------------------------------------------------------------------------------
+
+Third-party libraries under extern/ and Rust crates fetched at build time are
+governed by their own licenses (see THIRD_PARTY_NOTICES.md).
+
+1. BTstack (Non-Commercial Restriction):
+   The compiled bluecaster-core.exe statically links BlueKitchen BTstack
+   (extern/btstack), whose license (Clause 4) permits redistribution, use, or
+   modification "solely for personal benefit and not for any commercial purpose
+   or for monetary gain." That non-commercial restriction applies to compiled
+   binaries regardless of whether you elect Apache-2.0 or MIT for the Rust
+   source code. Commercial licenses are available from BlueKitchen GmbH
+   (contact@bluekitchen-gmbh.com).
+
+2. Fraunhofer FDK AAC (No Patent License / GPL Incompatibility):
+   The compiled bluecaster-core.exe statically links the Fraunhofer FDK AAC
+   Codec Library (extern/fdk-aac). Its software license grants NO express or
+   implied patent license (Section 3) and is NOT compatible with the GNU GPL.
+   Obtaining any patent licenses required for AAC encoding or distribution in
+   your jurisdiction is solely your responsibility.
+
+3. libldac (Apache-2.0 + Certification Notice):
+   The compiled bluecaster-core.exe statically links AOSP libldac
+   (extern/libldac, Apache-2.0, Copyright Sony Corporation). Per its NOTICE
+   file, Sony LDAC certification is required for commercial/certified products.
+
+4. VB-CABLE (Not Bundled):
+   VB-Audio Virtual Cable (VB-CABLE) is proprietary donationware and is NEVER
+   bundled in this repository or its binaries. Optional setup scripts download
+   the official installer on demand and verify its SHA-256 digest.
+
+-------------------------------------------------------------------------------
+TRADEMARK DISCLAIMER
+-------------------------------------------------------------------------------
+
+"LDAC" and the LDAC logo are trademarks of Sony Group Corporation.
+"Bluetooth" is a registered trademark of Bluetooth SIG, Inc.
+"Windows" and "WinUSB" are trademarks of Microsoft Corporation.
+"VB-CABLE" is a trademark of VB-Audio Software.
+
+This is an independent open-source software project. It is NOT certified by,
+endorsed by, sponsored by, or affiliated with Sony Group Corporation,
+Bluetooth SIG, Inc., Fraunhofer-Gesellschaft, or VB-Audio Software.

@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "instance_id": "",
+  "vid_pid_prefix": "USB\\VID_8087&PID_0029\\",
+  "label": "Intel Wireless Bluetooth",
+  "pinned_inf": "",
+  "pinned_section": "ibtusb",
+  "pinned_version": "",
+  "pinned_service": "BTHUSB",
+  "pinned_provider": "Intel Corporation",
+  "pinned_description": "Intel(R) Wireless Bluetooth(R)",
+  "pinned_class_guid": "{E0CBF06C-CD8B-4647-BB8A-263B43F0F974}",
+  "pinned_lower_filters": [
+    "ibtusb"
+  ],
+  "refuse_unpinned_fallback": false,
+  "quiesce_windows_radio": true
+}

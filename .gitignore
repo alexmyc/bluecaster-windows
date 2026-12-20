@@ -1,0 +1,88 @@
+# Build output: Cargo (wherever cargo was started from), the decoder tool's CMake build
+target/
+build/
+# What the web UI (up to 3.0.x) left in a checkout
+app/src/ui/node_modules/
+app/src/ui/dist/
+app/src/ui/src-tauri/
+
+# Compiled objects and binaries
+*.obj
+*.o
+*.lib
+*.a
+*.dll
+*.exe
+*.pdb
+*.exp
+*.ilk
+
+# Downloaded at runtime (firmware)
+*.fw
+*.bin
+
+# Packages
+*.zip
+*.7z
+
+# Signing material (never commit)
+*.key
+*.password.txt
+*.sig
+*.pfx
+
+# Local machine configuration, pairing keys, runtime state & backups (NEVER commit)
+config/*.json
+!config/*.example.json
+data/
+adapters/
+backup_local_state/
+public_repo_staging/
+.toolchain/
+transcript_full*.jsonl
+GITHUB_PORTABILITY_AUDIT.md
+VBCABLE_*.zip
+
+# Logs, captures, temporary files
+*.log
+*.pklg
+*.tmp
+*.bak
+*.orig
+*.rej
+*.swp
+*~
+.temp/
+
+# Python (tools/emu, tools/linux_sink)
+.venv/
+__pycache__/
+*.pyc
+tools/emu/out/
+tools/linux_sink/bluecaster_sink_keys.json
+
+# IDE / editor
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# OS
+Thumbs.db
+.DS_Store
+Desktop.ini
+
+# AI assistants (local only)
+.claude/
+CLAUDE.md
+AGENTS.md
+.cursor/
+.cursorrules
+.cursorignore
+.windsurf/
+.windsurfrules
+.aider*
+.codeium/
+.continue/
+.copilot/

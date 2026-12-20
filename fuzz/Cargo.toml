@@ -1,0 +1,37 @@
+[package]
+name = "bluecaster-fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+default = []
+# Enable with `cargo +nightly fuzz run <target> --features libfuzzer` (Linux/WSL/clang)
+libfuzzer = ["dep:libfuzzer-sys"]
+
+[dependencies]
+# Pure-Rust #![forbid(unsafe_code)] protocol & descriptor parsers (zero C FFI, OS-independent)
+codec = { path = "../app/src/crates/codec", default-features = false }
+hid-input = { path = "../app/src/crates/hid-input", default-features = false }
+libfuzzer-sys = { version = "0.4", optional = true }
+
+# Standalone workspace so `fuzz/` builds cleanly on both Linux `cargo-fuzz` and Windows CI smoke checks.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "fuzz_avdtp_negotiation"
+path = "fuzz_targets/fuzz_avdtp_negotiation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hid_descriptor"
+path = "fuzz_targets/fuzz_hid_descriptor.rs"
+test = false
+doc = false
+bench = false

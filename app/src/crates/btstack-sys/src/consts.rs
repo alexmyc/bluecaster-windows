@@ -1,0 +1,389 @@
+//! BTstack constants BlueCaster uses (btstack_defines.h, bluetooth.h, avdtp.h,
+//! avrcp.h of the BTstack version in extern/btstack)
+
+// ---- HCI packet types (H4) ----
+pub const HCI_COMMAND_DATA_PACKET: u8 = 0x01;
+pub const HCI_ACL_DATA_PACKET: u8 = 0x02;
+pub const HCI_SCO_DATA_PACKET: u8 = 0x03;
+pub const HCI_EVENT_PACKET: u8 = 0x04;
+pub const HCI_ISO_DATA_PACKET: u8 = 0x05;
+/// BTstack's log message pseudo packet type (HCI dump)
+pub const LOG_MESSAGE_PACKET: u8 = 0xFC;
+
+// ---- HCI events ----
+pub const HCI_EVENT_CONNECTION_COMPLETE: u8 = 0x03;
+pub const HCI_EVENT_CONNECTION_REQUEST: u8 = 0x04;
+pub const HCI_EVENT_DISCONNECTION_COMPLETE: u8 = 0x05;
+pub const HCI_EVENT_SYNCHRONOUS_CONNECTION_COMPLETE: u8 = 0x2C;
+pub const HCI_EVENT_AUTHENTICATION_COMPLETE: u8 = 0x06;
+pub const HCI_EVENT_REMOTE_NAME_REQUEST_COMPLETE: u8 = 0x07;
+pub const HCI_EVENT_COMMAND_COMPLETE: u8 = 0x0E;
+pub const HCI_EVENT_COMMAND_STATUS: u8 = 0x0F;
+pub const HCI_EVENT_NUMBER_OF_COMPLETED_PACKETS: u8 = 0x13;
+pub const HCI_EVENT_PIN_CODE_REQUEST: u8 = 0x16;
+pub const HCI_EVENT_LINK_KEY_REQUEST: u8 = 0x17;
+pub const HCI_EVENT_LINK_KEY_NOTIFICATION: u8 = 0x18;
+pub const HCI_EVENT_IO_CAPABILITY_RESPONSE: u8 = 0x32;
+pub const HCI_EVENT_USER_CONFIRMATION_REQUEST: u8 = 0x33;
+pub const HCI_EVENT_SIMPLE_PAIRING_COMPLETE: u8 = 0x36;
+pub const HCI_EVENT_USER_PASSKEY_NOTIFICATION: u8 = 0x3B;
+pub const HCI_EVENT_READ_REMOTE_SUPPORTED_FEATURES_COMPLETE: u8 = 0x0B;
+pub const HCI_EVENT_READ_REMOTE_VERSION_INFORMATION_COMPLETE: u8 = 0x0C;
+pub const HCI_EVENT_QOS_SETUP_COMPLETE: u8 = 0x0D;
+pub const HCI_EVENT_ROLE_CHANGE: u8 = 0x12;
+pub const HCI_EVENT_MODE_CHANGE: u8 = 0x14;
+pub const HCI_EVENT_MAX_SLOTS_CHANGED: u8 = 0x1B;
+pub const HCI_EVENT_CONNECTION_PACKET_TYPE_CHANGED: u8 = 0x1D;
+pub const HCI_EVENT_LINK_SUPERVISION_TIMEOUT_CHANGED: u8 = 0x38;
+pub const HCI_EVENT_VENDOR_SPECIFIC: u8 = 0xFF;
+
+// ---- BTstack events ----
+pub const BTSTACK_EVENT_STATE: u8 = 0x60;
+pub const HCI_EVENT_TRANSPORT_PACKET_SENT: u8 = 0x6E;
+/// SCO: a packet can be sent now ([`crate::Stack::sco_request_can_send_now`]);
+/// the H2 transport sends it too, as its send token
+pub const HCI_EVENT_SCO_CAN_SEND_NOW: u8 = 0x6F;
+pub const GAP_EVENT_INQUIRY_RESULT: u8 = 0xDC;
+pub const GAP_EVENT_INQUIRY_COMPLETE: u8 = 0xDD;
+pub const HCI_EVENT_AVDTP_META: u8 = 0xEB;
+pub const HCI_EVENT_AVRCP_META: u8 = 0xEC;
+pub const HCI_EVENT_HFP_META: u8 = 0xE9;
+pub const HCI_EVENT_HID_META: u8 = 0xEF;
+pub const HID_SUBEVENT_INCOMING_CONNECTION: u8 = 0x01;
+pub const HID_SUBEVENT_CONNECTION_OPENED: u8 = 0x02;
+pub const HID_SUBEVENT_CONNECTION_CLOSED: u8 = 0x03;
+pub const HID_SUBEVENT_REPORT: u8 = 0x0C;
+pub const HID_SUBEVENT_DESCRIPTOR_AVAILABLE: u8 = 0x0D;
+pub const HFP_SUBEVENT_SERVICE_LEVEL_CONNECTION_ESTABLISHED: u8 = 0x01;
+pub const HFP_SUBEVENT_SERVICE_LEVEL_CONNECTION_RELEASED: u8 = 0x02;
+/// Format 1H1HB1222: acl handle, status, sco handle, address, negotiated
+/// codec, packet types, rx packet length, tx packet length
+pub const HFP_SUBEVENT_AUDIO_CONNECTION_ESTABLISHED: u8 = 0x03;
+pub const HFP_SUBEVENT_AUDIO_CONNECTION_RELEASED: u8 = 0x04;
+pub const HFP_CODEC_CVSD: u8 = 0x01;
+pub const HFP_CODEC_MSBC: u8 = 0x02;
+pub const HFP_CODEC_LC3_SWB: u8 = 0x03;
+/// AT+VGS from the headphones: acl handle, gain 0..15
+pub const HFP_SUBEVENT_SPEAKER_VOLUME: u8 = 0x14;
+/// AT+VGM from the headphones: acl handle, gain 0..15
+pub const HFP_SUBEVENT_MICROPHONE_VOLUME: u8 = 0x15;
+pub const HFP_SUBEVENT_HF_INDICATOR: u8 = 0x27;
+pub const HFP_SUBEVENT_APPLE_BATTERY_LEVEL: u8 = 0x2D;
+/// HF indicator: remaining battery, 0..100
+pub const HFP_HF_INDICATOR_UUID_BATTERY_LEVEL: u16 = 0x0002;
+pub const HCI_EVENT_A2DP_META: u8 = 0xF0;
+
+// ---- RFCOMM, SDP client ----
+/// Packet type of an RFCOMM channel's data
+pub const L2CAP_DATA_PACKET: u8 = 0x06;
+pub const RFCOMM_DATA_PACKET: u8 = 0x07;
+pub const RFCOMM_EVENT_CHANNEL_OPENED: u8 = 0x80;
+pub const RFCOMM_EVENT_CHANNEL_CLOSED: u8 = 0x81;
+pub const RFCOMM_EVENT_CAN_SEND_NOW: u8 = 0x89;
+pub const SDP_EVENT_QUERY_COMPLETE: u8 = 0x91;
+pub const SDP_EVENT_QUERY_RFCOMM_SERVICE: u8 = 0x92;
+pub const SDP_EVENT_QUERY_ATTRIBUTE_VALUE: u8 = 0x94;
+
+// ---- HCI opcodes ----
+pub const HCI_OPCODE_INQUIRY: u16 = 0x0401;
+pub const HCI_OPCODE_READ_LOCAL_VERSION_INFORMATION: u16 = 0x1001;
+pub const HCI_OPCODE_READ_BD_ADDR: u16 = 0x1009;
+pub const HCI_OPCODE_READ_RSSI: u16 = 0x1405;
+pub const HCI_OPCODE_READ_AFH_CHANNEL_MAP: u16 = 0x1406;
+pub const HCI_OPCODE_READ_FAILED_CONTACT_COUNTER: u16 = 0x1401;
+pub const HCI_OPCODE_READ_CLOCK: u16 = 0x1407;
+pub const HCI_OPCODE_READ_LINK_QUALITY: u16 = 0x1403;
+pub const HCI_OPCODE_READ_LINK_SUPERVISION_TIMEOUT: u16 = 0x0C36;
+pub const HCI_OPCODE_READ_REMOTE_VERSION_INFORMATION: u16 = 0x041D;
+pub const HCI_OPCODE_CHANGE_CONNECTION_PACKET_TYPE: u16 = 0x040F;
+pub const HCI_OPCODE_WRITE_LINK_POLICY_SETTINGS: u16 = 0x080D;
+pub const HCI_OPCODE_SET_AFH_HOST_CHANNEL_CLASSIFICATION: u16 = 0x0C3F;
+
+// ---- AVDTP / A2DP subevents ----
+pub const AVDTP_SUBEVENT_SIGNALING_SEP_FOUND: u8 = 0x06;
+pub const AVDTP_SUBEVENT_SIGNALING_SEP_DICOVERY_DONE: u8 = 0x1C;
+// The AVDTP events the A2DP sink tool reads (sink endpoints: through the sink
+// callback, untranslated by the A2DP layer)
+pub const AVDTP_SUBEVENT_SIGNALING_ACCEPT: u8 = 0x01;
+pub const AVDTP_SUBEVENT_SIGNALING_CONNECTION_ESTABLISHED: u8 = 0x04;
+pub const AVDTP_SUBEVENT_SIGNALING_CONNECTION_RELEASED: u8 = 0x05;
+pub const AVDTP_SUBEVENT_SIGNALING_MEDIA_CODEC_SBC_CONFIGURATION: u8 = 0x14;
+pub const AVDTP_SUBEVENT_SIGNALING_MEDIA_CODEC_MPEG_AAC_CONFIGURATION: u8 = 0x16;
+pub const AVDTP_SUBEVENT_SIGNALING_MEDIA_CODEC_OTHER_CONFIGURATION: u8 = 0x18;
+pub const AVDTP_SUBEVENT_STREAMING_CONNECTION_ESTABLISHED: u8 = 0x19;
+pub const AVDTP_SUBEVENT_STREAMING_CONNECTION_RELEASED: u8 = 0x1A;
+// AVDTP signal identifiers (AVDTP 8.5)
+pub const AVDTP_SI_START: u8 = 0x07;
+pub const AVDTP_SI_CLOSE: u8 = 0x08;
+pub const AVDTP_SI_SUSPEND: u8 = 0x09;
+pub const AVDTP_SI_ABORT: u8 = 0x0A;
+
+pub const A2DP_SUBEVENT_STREAMING_CAN_SEND_MEDIA_PACKET_NOW: u8 = 0x01;
+pub const A2DP_SUBEVENT_SIGNALING_MEDIA_CODEC_SBC_CONFIGURATION: u8 = 0x02;
+pub const A2DP_SUBEVENT_SIGNALING_MEDIA_CODEC_MPEG_AAC_CONFIGURATION: u8 = 0x04;
+pub const A2DP_SUBEVENT_SIGNALING_MEDIA_CODEC_OTHER_CONFIGURATION: u8 = 0x07;
+pub const A2DP_SUBEVENT_STREAM_ESTABLISHED: u8 = 0x08;
+pub const A2DP_SUBEVENT_STREAM_STARTED: u8 = 0x0A;
+pub const A2DP_SUBEVENT_STREAM_SUSPENDED: u8 = 0x0B;
+pub const A2DP_SUBEVENT_STREAM_STOPPED: u8 = 0x0C;
+pub const A2DP_SUBEVENT_STREAM_RELEASED: u8 = 0x0D;
+pub const A2DP_SUBEVENT_COMMAND_ACCEPTED: u8 = 0x0E;
+pub const A2DP_SUBEVENT_COMMAND_REJECTED: u8 = 0x0F;
+pub const A2DP_SUBEVENT_SIGNALING_CONNECTION_ESTABLISHED: u8 = 0x10;
+pub const A2DP_SUBEVENT_SIGNALING_CONNECTION_RELEASED: u8 = 0x11;
+pub const A2DP_SUBEVENT_SIGNALING_MEDIA_CODEC_SBC_CAPABILITY: u8 = 0x13;
+pub const A2DP_SUBEVENT_SIGNALING_MEDIA_CODEC_MPEG_AAC_CAPABILITY: u8 = 0x15;
+pub const A2DP_SUBEVENT_SIGNALING_MEDIA_CODEC_OTHER_CAPABILITY: u8 = 0x18;
+pub const A2DP_SUBEVENT_SIGNALING_DELAY_REPORTING_CAPABILITY: u8 = 0x19;
+pub const A2DP_SUBEVENT_SIGNALING_DELAY_REPORT: u8 = 0x1A;
+pub const A2DP_SUBEVENT_SIGNALING_CAPABILITIES_DONE: u8 = 0x1B;
+pub const A2DP_SUBEVENT_SIGNALING_CAPABILITIES_COMPLETE: u8 = 0x1C;
+
+// ---- AVRCP subevents ----
+pub const AVRCP_SUBEVENT_NOTIFICATION_VOLUME_CHANGED: u8 = 0x0D;
+pub const AVRCP_SUBEVENT_SET_ABSOLUTE_VOLUME_RESPONSE: u8 = 0x10;
+pub const AVRCP_SUBEVENT_CONNECTION_ESTABLISHED: u8 = 0x12;
+pub const AVRCP_SUBEVENT_CONNECTION_RELEASED: u8 = 0x13;
+pub const AVRCP_SUBEVENT_PLAY_STATUS_QUERY: u8 = 0x19;
+pub const AVRCP_SUBEVENT_OPERATION: u8 = 0x1A;
+
+// ---- AVDTP ----
+pub const AVDTP_AUDIO: u8 = 0;
+pub const AVDTP_SOURCE: u8 = 0;
+pub const AVDTP_SINK: u8 = 1;
+pub const AVDTP_CODEC_SBC: u8 = 0x00;
+pub const AVDTP_CODEC_MPEG_2_4_AAC: u8 = 0x02;
+pub const AVDTP_CODEC_NON_A2DP: u8 = 0xFF;
+/// avdtp_channel_mode_t
+pub const AVDTP_CHANNEL_MODE_MONO: i32 = 1;
+pub const AVDTP_CHANNEL_MODE_DUAL_CHANNEL: i32 = 2;
+pub const AVDTP_CHANNEL_MODE_STEREO: i32 = 3;
+pub const AVDTP_CHANNEL_MODE_JOINT_STEREO: i32 = 4;
+/// avdtp_sbc_block_length_t (16 / 12 / 8 / 4)
+pub const AVDTP_SBC_BLOCK_LENGTH_16: i32 = 1;
+pub const AVDTP_SBC_BLOCK_LENGTH_12: i32 = 2;
+pub const AVDTP_SBC_BLOCK_LENGTH_8: i32 = 4;
+pub const AVDTP_SBC_BLOCK_LENGTH_4: i32 = 8;
+/// avdtp_sbc_subbands_t (8 / 4)
+pub const AVDTP_SBC_SUBBANDS_8: i32 = 1;
+pub const AVDTP_SBC_SUBBANDS_4: i32 = 2;
+/// avdtp_sbc_allocation_method_t
+pub const AVDTP_SBC_ALLOCATION_METHOD_LOUDNESS: i32 = 1;
+pub const AVDTP_SBC_ALLOCATION_METHOD_SNR: i32 = 2;
+/// avdtp_aac_object_type_t
+pub const AVDTP_AAC_MPEG2_LC: i32 = 1;
+pub const AVDTP_AAC_MPEG4_LC: i32 = 2;
+
+// ---- AVRCP ----
+pub const AVRCP_FEATURE_MASK_CATEGORY_PLAYER_OR_RECORDER: u16 = 0x0001;
+pub const AVRCP_FEATURE_MASK_CATEGORY_MONITOR_OR_AMPLIFIER: u16 = 0x0002;
+pub const AVRCP_NOTIFICATION_EVENT_PLAYBACK_STATUS_CHANGED: u8 = 0x01;
+pub const AVRCP_NOTIFICATION_EVENT_VOLUME_CHANGED: u8 = 0x0D;
+pub const AVRCP_PLAYBACK_STATUS_STOPPED: u8 = 0x00;
+pub const AVRCP_PLAYBACK_STATUS_PLAYING: u8 = 0x01;
+pub const AVRCP_PLAYBACK_STATUS_PAUSED: u8 = 0x02;
+pub const AVRCP_OPERATION_ID_VOLUME_UP: u8 = 0x41;
+pub const AVRCP_OPERATION_ID_VOLUME_DOWN: u8 = 0x42;
+pub const AVRCP_OPERATION_ID_MUTE: u8 = 0x43;
+pub const AVRCP_OPERATION_ID_PLAY: u8 = 0x44;
+pub const AVRCP_OPERATION_ID_STOP: u8 = 0x45;
+pub const AVRCP_OPERATION_ID_PAUSE: u8 = 0x46;
+pub const AVRCP_OPERATION_ID_REWIND: u8 = 0x48;
+pub const AVRCP_OPERATION_ID_FAST_FORWARD: u8 = 0x49;
+pub const AVRCP_OPERATION_ID_FORWARD: u8 = 0x4B;
+pub const AVRCP_OPERATION_ID_BACKWARD: u8 = 0x4C;
+
+// ---- Status / error codes ----
+pub const ERROR_CODE_SUCCESS: u8 = 0x00;
+pub const ERROR_CODE_UNKNOWN_HCI_COMMAND: u8 = 0x01;
+pub const ERROR_CODE_PAGE_TIMEOUT: u8 = 0x04;
+pub const ERROR_CODE_AUTHENTICATION_FAILURE: u8 = 0x05;
+pub const ERROR_CODE_PIN_OR_KEY_MISSING: u8 = 0x06;
+pub const ERROR_CODE_CONNECTION_TIMEOUT: u8 = 0x08;
+pub const ERROR_CODE_CONNECTION_ACCEPT_TIMEOUT_EXCEEDED: u8 = 0x10;
+pub const SDP_QUERY_INCOMPLETE: u8 = 0x81;
+pub const ERROR_CODE_COMMAND_DISALLOWED: u8 = 0x0C;
+pub const ERROR_CODE_CONNECTION_REJECTED_DUE_TO_LIMITED_RESOURCES: u8 = 0x0D;
+pub const ERROR_CODE_INVALID_HCI_COMMAND_PARAMETERS: u8 = 0x12;
+pub const ERROR_CODE_REMOTE_USER_TERMINATED_CONNECTION: u8 = 0x13;
+pub const ERROR_CODE_REMOTE_DEVICE_TERMINATED_CONNECTION_DUE_TO_LOW_RESOURCES: u8 = 0x14;
+pub const ERROR_CODE_REMOTE_DEVICE_TERMINATED_CONNECTION_DUE_TO_POWER_OFF: u8 = 0x15;
+pub const ERROR_CODE_UNSPECIFIED_ERROR: u8 = 0x1F;
+pub const ERROR_CODE_LMP_ERROR_TRANSACTION_COLLISION: u8 = 0x23;
+pub const ERROR_CODE_DIFFERENT_TRANSACTION_COLLISION: u8 = 0x2A;
+pub const L2CAP_CONNECTION_PIN_OR_LINK_KEY_MISSING: u8 = 0x63;
+pub const L2CAP_CONNECTION_RESPONSE_RESULT_REFUSED_SECURITY: u8 = 0x66;
+pub const L2CAP_CONNECTION_RESPONSE_RESULT_RTX_TIMEOUT: u8 = 0x69;
+pub const L2CAP_CONNECTION_BASEBAND_DISCONNECT: u8 = 0x6A;
+
+/// Bluetooth SIG company identifiers seen in HCI Read Local Version
+pub const COMPANY_ID_BROADCOM: u16 = 0x000F;
+pub const COMPANY_ID_REALTEK: u16 = 0x005D;
+
+// ---- LE (experimental LE Audio) ----
+
+/// Timer id of bt-host's LE core (its own timer queue runs on this one id;
+/// bt-host's other ids: 1 AFH, 2 playback)
+pub const TIMER_LE: u32 = 3;
+
+/// Timer id btstack-sys keeps for itself: the time limit of a channel
+/// request held until its link is encrypted (never reaches the app)
+pub const TIMER_ENCRYPTION_GATE: u32 = 15;
+
+/// Timer id btstack-sys keeps for itself: the time limit of ACL data held
+/// until its connection is known (never reaches the app)
+pub const TIMER_EARLY_ACL: u32 = 14;
+
+/// The LE controller commands' OGF (opcode >> 10)
+pub const OGF_LE_CONTROLLER: u16 = 0x08;
+pub const HCI_OPCODE_READ_LOCAL_SUPPORTED_COMMANDS: u16 = 0x1002;
+pub const HCI_OPCODE_READ_LOCAL_SUPPORTED_FEATURES: u16 = 0x1003;
+pub const HCI_OPCODE_READ_BUFFER_SIZE: u16 = 0x1005;
+pub const HCI_OPCODE_WRITE_LE_HOST_SUPPORTED: u16 = 0x0C6D;
+pub const HCI_OPCODE_DISCONNECT: u16 = 0x0406;
+pub const HCI_OPCODE_LE_SET_SCAN_PARAMETERS: u16 = 0x200B;
+pub const HCI_OPCODE_LE_READ_BUFFER_SIZE: u16 = 0x2002;
+pub const HCI_OPCODE_LE_READ_BUFFER_SIZE_V2: u16 = 0x2060;
+pub const HCI_OPCODE_LE_SET_CIG_PARAMETERS: u16 = 0x2062;
+pub const HCI_OPCODE_LE_CREATE_CIS: u16 = 0x2064;
+pub const HCI_OPCODE_LE_REMOVE_CIG: u16 = 0x2065;
+
+pub const HCI_EVENT_ENCRYPTION_CHANGE: u8 = 0x08;
+pub const HCI_EVENT_ENCRYPTION_KEY_REFRESH_COMPLETE: u8 = 0x30;
+pub const HCI_EVENT_LE_META: u8 = 0x3E;
+pub const HCI_EVENT_ENCRYPTION_CHANGE_V2: u8 = 0x59;
+/// To the ISO handler ([`crate::Source::Iso`]): group id, stream id, CIS
+/// handle (2), stream index, group complete
+pub const HCI_EVENT_CIS_CAN_SEND_NOW: u8 = 0x6C;
+pub const HCI_EVENT_BIS_CAN_SEND_NOW: u8 = 0x6B;
+
+/// Classic ([`crate::Source::L2capClassic`]): status, address, connection,
+/// PSM, local cid, remote cid, local MTU, remote MTU, flush timeout,
+/// incoming, mode, FCS
+pub const L2CAP_EVENT_CHANNEL_OPENED: u8 = 0x70;
+/// [`crate::Stack::l2cap_register_service`] of a PSM registered already
+pub const L2CAP_SERVICE_ALREADY_REGISTERED: u8 = 0x6B;
+/// To the channel's handler ([`crate::Source::L2capCbm`],
+/// [`crate::Source::L2capClassic`]): local cid
+pub const L2CAP_EVENT_CHANNEL_CLOSED: u8 = 0x71;
+/// A device opens a channel to a registered PSM: address, connection, PSM,
+/// local cid, remote cid
+pub const L2CAP_EVENT_INCOMING_CONNECTION: u8 = 0x72;
+/// After [`crate::Stack::l2cap_request_can_send_now`]: local cid
+pub const L2CAP_EVENT_CAN_SEND_NOW: u8 = 0x79;
+/// The SDU given to [`crate::Stack::cbm_send`] went out: local cid
+pub const L2CAP_EVENT_PACKET_SENT: u8 = 0x7A;
+/// Status, address type, address, connection, incoming, PSM, local cid,
+/// remote cid, local MTU, remote MTU
+pub const L2CAP_EVENT_CBM_CHANNEL_OPENED: u8 = 0x7D;
+
+pub const GATT_EVENT_QUERY_COMPLETE: u8 = 0xA0;
+pub const GATT_EVENT_SERVICE_QUERY_RESULT: u8 = 0xA1;
+pub const GATT_EVENT_CHARACTERISTIC_QUERY_RESULT: u8 = 0xA2;
+pub const GATT_EVENT_INCLUDED_SERVICE_QUERY_RESULT: u8 = 0xA3;
+pub const GATT_EVENT_CHARACTERISTIC_VALUE_QUERY_RESULT: u8 = 0xA5;
+pub const GATT_EVENT_LONG_CHARACTERISTIC_VALUE_QUERY_RESULT: u8 = 0xA6;
+pub const GATT_EVENT_NOTIFICATION: u8 = 0xA7;
+pub const GATT_EVENT_INDICATION: u8 = 0xA8;
+pub const GATT_EVENT_MTU: u8 = 0xAB;
+pub const ATT_EVENT_CONNECTED: u8 = 0xB3;
+pub const ATT_EVENT_DISCONNECTED: u8 = 0xB4;
+pub const ATT_EVENT_MTU_EXCHANGE_COMPLETE: u8 = 0xB5;
+pub const ATT_EVENT_HANDLE_VALUE_INDICATION_COMPLETE: u8 = 0xB6;
+
+pub const SM_EVENT_JUST_WORKS_REQUEST: u8 = 0xC8;
+pub const SM_EVENT_PASSKEY_DISPLAY_NUMBER: u8 = 0xC9;
+pub const SM_EVENT_PASSKEY_INPUT_NUMBER: u8 = 0xCB;
+pub const SM_EVENT_NUMERIC_COMPARISON_REQUEST: u8 = 0xCC;
+pub const SM_EVENT_IDENTITY_RESOLVING_STARTED: u8 = 0xCD;
+pub const SM_EVENT_IDENTITY_RESOLVING_FAILED: u8 = 0xCE;
+pub const SM_EVENT_IDENTITY_RESOLVING_SUCCEEDED: u8 = 0xCF;
+pub const SM_EVENT_AUTHORIZATION_REQUEST: u8 = 0xD0;
+pub const SM_EVENT_IDENTITY_CREATED: u8 = 0xD3;
+pub const SM_EVENT_PAIRING_STARTED: u8 = 0xD4;
+pub const SM_EVENT_PAIRING_COMPLETE: u8 = 0xD5;
+pub const SM_EVENT_REENCRYPTION_STARTED: u8 = 0xD6;
+pub const SM_EVENT_REENCRYPTION_COMPLETE: u8 = 0xD7;
+
+pub const GAP_EVENT_ADVERTISING_REPORT: u8 = 0xDA;
+pub const GAP_EVENT_EXTENDED_ADVERTISING_REPORT: u8 = 0xDB;
+pub const HCI_EVENT_META_GAP: u8 = 0xE7;
+pub const GAP_SUBEVENT_BIG_CREATED: u8 = 0x02;
+pub const GAP_SUBEVENT_BIG_TERMINATED: u8 = 0x03;
+pub const GAP_SUBEVENT_CIG_CREATED: u8 = 0x06;
+pub const GAP_SUBEVENT_CIS_CREATED: u8 = 0x07;
+pub const GAP_SUBEVENT_LE_CONNECTION_COMPLETE: u8 = 0x08;
+pub const GAP_SUBEVENT_BONDING_DELETED: u8 = 0x09;
+
+/// bd_addr_type_t
+pub const BD_ADDR_TYPE_LE_PUBLIC: u8 = 0;
+pub const BD_ADDR_TYPE_LE_RANDOM: u8 = 1;
+pub const BD_ADDR_TYPE_LE_PUBLIC_IDENTITY: u8 = 2;
+pub const BD_ADDR_TYPE_LE_RANDOM_IDENTITY: u8 = 3;
+pub const BD_ADDR_TYPE_UNKNOWN: u8 = 0xFE;
+
+pub const HCI_CON_HANDLE_INVALID: u16 = 0xFFFF;
+
+/// ATT characteristic properties (bluetooth.h), plus BTstack's flag for
+/// values served by the read / write callbacks
+pub const ATT_PROPERTY_BROADCAST: u16 = 0x01;
+pub const ATT_PROPERTY_READ: u16 = 0x02;
+pub const ATT_PROPERTY_WRITE_WITHOUT_RESPONSE: u16 = 0x04;
+pub const ATT_PROPERTY_WRITE: u16 = 0x08;
+pub const ATT_PROPERTY_NOTIFY: u16 = 0x10;
+pub const ATT_PROPERTY_INDICATE: u16 = 0x20;
+pub const ATT_PROPERTY_DYNAMIC: u16 = 0x100;
+/// att_db_util permissions
+pub const ATT_SECURITY_NONE: u8 = 0;
+pub const ATT_SECURITY_ENCRYPTED: u8 = 1;
+pub const ATT_SECURITY_AUTHENTICATED: u8 = 2;
+pub const ATT_SECURITY_AUTHORIZED: u8 = 3;
+/// Write callback modes (prepared writes)
+pub const ATT_TRANSACTION_MODE_NONE: u16 = 0;
+pub const ATT_TRANSACTION_MODE_ACTIVE: u16 = 1;
+pub const ATT_TRANSACTION_MODE_EXECUTE: u16 = 2;
+pub const ATT_TRANSACTION_MODE_CANCEL: u16 = 3;
+pub const ATT_TRANSACTION_MODE_VALIDATE: u16 = 4;
+pub const ATT_DEFAULT_MTU: u16 = 23;
+
+pub const ATT_ERROR_SUCCESS: u8 = 0x00;
+pub const ATT_ERROR_INVALID_HANDLE: u8 = 0x01;
+pub const ATT_ERROR_READ_NOT_PERMITTED: u8 = 0x02;
+pub const ATT_ERROR_WRITE_NOT_PERMITTED: u8 = 0x03;
+pub const ATT_ERROR_REQUEST_NOT_SUPPORTED: u8 = 0x06;
+pub const ATT_ERROR_INVALID_OFFSET: u8 = 0x07;
+pub const ATT_ERROR_ATTRIBUTE_NOT_LONG: u8 = 0x0B;
+pub const ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH: u8 = 0x0D;
+pub const ATT_ERROR_UNLIKELY_ERROR: u8 = 0x0E;
+pub const ATT_ERROR_INSUFFICIENT_ENCRYPTION: u8 = 0x0F;
+pub const ATT_ERROR_VALUE_NOT_ALLOWED: u8 = 0x13;
+pub const ATT_ERROR_HCI_DISCONNECT_RECEIVED: u8 = 0x1F;
+
+pub const GATT_CLIENT_CHARACTERISTICS_CONFIGURATION_NONE: u16 = 0;
+pub const GATT_CLIENT_CHARACTERISTICS_CONFIGURATION_NOTIFICATION: u16 = 1;
+pub const GATT_CLIENT_CHARACTERISTICS_CONFIGURATION_INDICATION: u16 = 2;
+
+/// sm_set_authentication_requirements flags (Stack::le_init sets SC + bonding)
+pub const SM_AUTHREQ_BONDING: u8 = 0x01;
+pub const SM_AUTHREQ_MITM_PROTECTION: u8 = 0x04;
+pub const SM_AUTHREQ_SECURE_CONNECTION: u8 = 0x08;
+
+pub const ERROR_CODE_UNKNOWN_CONNECTION_IDENTIFIER: u8 = 0x02;
+pub const ERROR_CODE_MEMORY_CAPACITY_EXCEEDED: u8 = 0x07;
+pub const ERROR_CODE_ACL_CONNECTION_ALREADY_EXISTS: u8 = 0x0B;
+pub const ERROR_CODE_CONNECTION_TERMINATED_BY_LOCAL_HOST: u8 = 0x16;
+pub const ERROR_CODE_CONNECTION_FAILED_TO_BE_ESTABLISHED: u8 = 0x3E;
+pub const BTSTACK_BUSY: u8 = 0x55;
+pub const BTSTACK_MEMORY_ALLOC_FAILED: u8 = 0x56;
+pub const BTSTACK_ACL_BUFFERS_FULL: u8 = 0x57;
+pub const GATT_CLIENT_BUSY: u8 = 0x94;
+pub const GATT_CLIENT_IN_WRONG_STATE: u8 = 0x95;
+
+/// LE PHY bits (LE Set CIG Parameters)
+pub const LE_PHY_1M: u8 = 0x01;
+pub const LE_PHY_2M: u8 = 0x02;
+/// The largest ISO SDU [`crate::Stack::iso_send`] takes (HCI_ISO_PAYLOAD_SIZE
+/// 400 of btstack_config.h, minus the 4-byte SDU header)
+pub const ISO_SDU_MAX: usize = 396;
+/// The largest GATT value the client writes ([`crate::Stack::gatt_write_value`])
+pub const ATT_VALUE_MAX: usize = 512;

@@ -1,0 +1,98 @@
+[workspace]
+resolver = "3"
+members = [
+    "app/src/crates/extern-version",
+    "app/src/crates/btstack-sys",
+    "app/src/crates/ldac-sys",
+    "app/src/crates/fdkaac-sys",
+    "app/src/crates/lc3-sys",
+    "app/src/crates/win-sys",
+    "app/src/crates/hci-transport",
+    "app/src/crates/codec",
+    "app/src/crates/audio-capture",
+    "app/src/crates/le-audio",
+    "app/src/crates/bt-host",
+    "app/src/crates/a2dp-sink",
+    "app/src/crates/pipeline",
+    "app/src/crates/core",
+    "app/src/crates/ipc",
+    "app/src/crates/voice-link",
+    "app/src/crates/dsp",
+    "app/src/crates/test-signal",
+    "app/src/crates/hid-input",
+    "app/src/crates/input-helper",
+    "app/src/crates/pcm-link",
+    "app/src/crates/session-host",
+    "app/src/core",
+    "app/src/driver",
+]
+# Lean Windows 10 LDAC fork: excludes unused codecs (aptX, LHDC V5, Opus, SSC),
+# GPUI/wgpu desktop UI, and release signing tools.
+exclude = [
+    "app/src/crates/nusb",
+    "fuzz",
+]
+
+[workspace.package]
+version = "3.1.5-beta.2"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+# Nothing here goes to crates.io (cargo-deny: path dependencies are fine)
+publish = false
+
+[workspace.dependencies]
+btstack-sys = { path = "app/src/crates/btstack-sys" }
+extern-version = { path = "app/src/crates/extern-version" }
+hci-transport = { path = "app/src/crates/hci-transport" }
+# Lean codec set: LDAC + AAC + built-in Rust SBC
+codec = { path = "app/src/crates/codec", default-features = false }
+bt-host = { path = "app/src/crates/bt-host" }
+a2dp-sink = { path = "app/src/crates/a2dp-sink" }
+pipeline = { path = "app/src/crates/pipeline", default-features = false }
+bluecaster-core = { path = "app/src/crates/core", default-features = false }
+win-sys = { path = "app/src/crates/win-sys" }
+audio-capture = { path = "app/src/crates/audio-capture" }
+ipc = { path = "app/src/crates/ipc" }
+le-audio = { path = "app/src/crates/le-audio" }
+lc3-sys = { path = "app/src/crates/lc3-sys" }
+voice-link = { path = "app/src/crates/voice-link" }
+dsp = { path = "app/src/crates/dsp" }
+test-signal = { path = "app/src/crates/test-signal" }
+hid-input = { path = "app/src/crates/hid-input" }
+input-helper = { path = "app/src/crates/input-helper" }
+pcm-link = { path = "app/src/crates/pcm-link" }
+session-host = { path = "app/src/crates/session-host" }
+
+cc = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+rtrb = "0.3"
+socket2 = "0.6"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+# nusb 0.2.8 with one accessor for the WinUSB interface handle
+[patch.crates-io]
+nusb = { path = "app/src/crates/nusb" }
+
+[profile.release]
+opt-level = 3
+debug = "line-tables-only"
+lto = "thin"
+codegen-units = 16
+
+[profile.release.package.codec]
+codegen-units = 1
+
+[profile.release.package.pipeline]
+codegen-units = 1
+
+[profile.release.package.dsp]
+codegen-units = 1

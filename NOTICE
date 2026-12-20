@@ -1,0 +1,43 @@
+BlueCaster for Windows (Bluetooth Hi-Fi)
+Copyright (c) 2026 Seiya Funaoka (Upstream BlueCaster)
+Copyright (c) 2026 BlueCaster for Windows Contributors
+
+This product is a hardened Windows systems fork of BlueCaster
+(https://github.com/SeiyaFunaokaJP/BlueCaster). Source code in this repository
+is dual-licensed under the Apache License, Version 2.0 or the MIT License
+(see LICENSE, LICENSE-APACHE, and LICENSE-MIT).
+
+IMPORTANT THIRD-PARTY BINARY & PATENT NOTICES
+=============================================
+
+1. BlueKitchen BTstack (NON-COMMERCIAL BINARY RESTRICTION)
+   Copyright (c) BlueKitchen GmbH (https://github.com/bluekitchen/btstack)
+   Compiled `bluecaster-core.exe` binaries statically link BTstack, which is
+   licensed for personal, educational, and non-commercial use ONLY. Any
+   commercial use or commercial binary redistribution requires a commercial
+   license from BlueKitchen GmbH (contact@bluekitchen-gmbh.com).
+
+2. Android / Sony libldac (Apache License, Version 2.0)
+   Copyright (C) 2003-2012 Sony Corporation
+   Licensed under the Apache License, Version 2.0.
+
+3. Fraunhofer FDK-AAC (Software License — NO PATENT LICENSE, GPL-Incompatible)
+   Copyright (C) 1995-2024 Fraunhofer-Gesellschaft zur Foerderung der
+   angewandten Forschung e.V.
+   Redistribution of compiled binaries does NOT convey any patent license;
+   see THIRD_PARTY_NOTICES.md for full terms.
+
+4. VB-Audio Virtual Cable (Optional On-Demand Download — NOT Bundled)
+   Copyright (c) VB-Audio Software (donationware, https://vb-audio.com/Cable/).
+   Not bundled in source or release archives; optionally downloaded on demand
+   with SHA-256 verification by scripts/Install-VirtualAudioEndpoint.ps1.
+
+TRADEMARK DISCLAIMER
+====================
+LDAC is a trademark of Sony Group Corporation. Bluetooth is a registered
+trademark of Bluetooth SIG, Inc. This independent open-source project is NOT
+certified by, endorsed by, or affiliated with Sony Group Corporation,
+Bluetooth SIG, Inc., Fraunhofer-Gesellschaft, or VB-Audio Software.
+
+See THIRD_PARTY_NOTICES.md and THIRD_PARTY_LICENSES.md for complete legal
+notices and full third-party license texts.

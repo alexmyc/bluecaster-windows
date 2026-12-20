@@ -1,0 +1,28 @@
+[package]
+name = "codec"
+description = "A2DP codecs: the Encoder trait, the Rust SBC encoder, wrappers of the C encoders, codec information and capability negotiation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["ldac", "aac"]
+ldac = ["dep:ldac-sys"]
+aac = ["dep:fdkaac-sys"]
+lc3 = ["dep:lc3-sys"]
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+tracing.workspace = true
+ldac-sys = { path = "../ldac-sys", optional = true }
+fdkaac-sys = { path = "../fdkaac-sys", optional = true }
+lc3-sys = { path = "../lc3-sys", optional = true }
+
+[dev-dependencies]
+btstack-sys = { workspace = true, features = ["sbc-reference"] }
+proptest = "1"
+
+[lints]
+workspace = true

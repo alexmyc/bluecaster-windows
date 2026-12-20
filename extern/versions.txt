@@ -1,0 +1,13 @@
+# The commit of each active submodule under extern/ that BlueCaster's bindings,
+# event layouts, and source patches are written for. The -sys crates' build
+# scripts stop when a checkout is at another commit, typically a submodule
+# left behind by a pull (`git submodule update --init --recursive`).
+#
+# Updating a submodule: change its line here in the same commit.
+# Building another version on purpose: put that commit here, or `*` to skip the
+# check for that library; nothing then guarantees that it matches.
+#
+# name     commit                                    version
+btstack    9edb5d82ea6ec4466a393415d65030929330acdf  v1.8.3-39-g9edb5d82e
+fdk-aac    a68a51aa45d86a43c7b228e3d45624af09dcdd8d  v3.0.0
+libldac    eeee1a3f5f8df1282e3a6d297085885fd886737b  android-15.0.0_r36-4-geeee1a3
