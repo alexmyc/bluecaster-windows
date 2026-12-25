@@ -470,19 +470,34 @@ $null = Test-BootRecoveryIntegrity -ThrowOnFailure
 Write-Host "[OK] Verified ACL-hardened SYSTEM Boot Recovery task, protected binaries, and %ProgramData%\BlueCaster\ ACLs." -ForegroundColor Green
 
 # === PHASE 4 (ATOMIC ORDER): Install & Start Minimal LocalSystem Driver Broker ===
+# Use PowerShell's native New-Service (direct Win32 CreateServiceW, defaulting to
+# LocalSystem) instead of sc.exe create/config because PowerShell 5.1 strips inner
+# double quotes around spaces in binPath= arguments (causing sc.exe exit code 1639).
 if ($existingBroker) {
-    & sc.exe config $BrokerServiceName binPath= $BrokerBinPath start= auto DisplayName= $BrokerDisplayName obj= LocalSystem | Out-Null
+    # Service was already stopped in Phase 1; delete and wait for SCM removal so
+    # New-Service cleanly applies the exact BinaryPathName without hitting error 1072.
+    & sc.exe delete $BrokerServiceName | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to update SCM service '$BrokerServiceName' (sc.exe exit code $LASTEXITCODE)."
+        throw "Failed to remove existing SCM service '$BrokerServiceName' before update (sc.exe exit code $LASTEXITCODE)."
     }
-} else {
-    & sc.exe create $BrokerServiceName binPath= $BrokerBinPath start= auto DisplayName= $BrokerDisplayName obj= LocalSystem | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to create SCM service '$BrokerServiceName' (sc.exe exit code $LASTEXITCODE)."
+    for ($i = 0; $i -lt 50 -and (Get-Service -Name $BrokerServiceName -ErrorAction SilentlyContinue); $i++) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (Get-Service -Name $BrokerServiceName -ErrorAction SilentlyContinue) {
+        throw "Existing SCM service '$BrokerServiceName' is still pending deletion (close Services MMC or retry)."
     }
 }
-& sc.exe description $BrokerServiceName $BrokerDescription | Out-Null
+$null = New-Service `
+    -Name $BrokerServiceName `
+    -BinaryPathName $BrokerBinPath `
+    -DisplayName $BrokerDisplayName `
+    -StartupType Automatic `
+    -Description $BrokerDescription `
+    -ErrorAction Stop
 & sc.exe failure $BrokerServiceName reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[WARN] sc.exe failure returned exit code $LASTEXITCODE for '$BrokerServiceName' (service still usable)." -ForegroundColor Yellow
+}
 Start-Service -Name $BrokerServiceName -ErrorAction Stop
 $brokerRef = Get-Service -Name $BrokerServiceName -ErrorAction Stop
 $brokerRef.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, (New-TimeSpan -Seconds 15))
