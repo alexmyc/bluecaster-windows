@@ -153,6 +153,11 @@ pub struct TrayView {
     pub volume_muted: bool,
     /// Configured HID devices `(name, connected)` (e.g. Logitech MX Master 3)
     pub hid_devices: Vec<(String, bool)>,
+    /// Closed-loop RF link telemetry (lock-free snapshot while streaming)
+    pub rf_acl_rtt_us: u32,
+    pub rf_acl_backlog: u32,
+    pub rf_rssi: Option<i8>,
+    pub rf_link_quality: Option<u8>,
 }
 
 /// Both modes: a session's fallback to the device's other mode
@@ -3381,6 +3386,8 @@ impl CoreState {
                 (label, d.connected)
             })
             .collect();
+        let (rf_acl_rtt_us, rf_acl_backlog, rf_rssi, rf_link_quality) =
+            if streaming { self.service.stats().rf_telemetry_snapshot() } else { (0, 0, None, None) };
         (self.tray)(TrayView {
             streaming,
             connecting,
@@ -3401,6 +3408,10 @@ impl CoreState {
             volume_percent,
             volume_muted,
             hid_devices,
+            rf_acl_rtt_us,
+            rf_acl_backlog,
+            rf_rssi,
+            rf_link_quality,
         });
     }
 

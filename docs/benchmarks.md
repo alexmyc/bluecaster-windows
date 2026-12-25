@@ -2,7 +2,7 @@
 
 This guide documents how to reproduce objective telemetry for **BlueCaster for Windows** (`bluecaster-core.exe --benchmark-json`) and how to run a controlled **Windows Native Bluetooth (`BTHUSB` / `BthA2dp`) vs. BlueCaster (`WinUSB` / `BTstack`)** A/B comparison on your own hardware.
 
-No unverified claims or synthetic estimates are used in this document; every measurement in Section 2 is direct output from `bluecaster-core.exe --benchmark-json`.
+No unverified claims or synthetic estimates are used in this document; every measurement in Section 2 is direct output from `bluecaster-core.exe --benchmark-json` (`schema_version = 2`).
 
 ---
 
@@ -11,7 +11,7 @@ No unverified claims or synthetic estimates are used in this document; every mea
 `bluecaster-core.exe --benchmark-json` performs a safe, read-only benchmark with **zero driver changes**, **zero registry modifications**, and **zero PII** (all MAC addresses, personal device names, and local paths are omitted):
 
 ```powershell
-# Default run (300 timed encode calls per codec + optional live IPC & sanitized log summary):
+# Default run (300 timed encode calls per codec + AVX2 DSP + HighResTimer + optional live IPC):
 .\target\release\bluecaster-core.exe --benchmark-json --out benchmark_result.json
 
 # Deterministic offline-only run with 500 timed calls per codec:
@@ -21,39 +21,58 @@ No unverified claims or synthetic estimates are used in this document; every mea
 .\target\release\bluecaster-core.exe --benchmark-json --live-samples 10 --out benchmark_live.json
 ```
 
-### What `--benchmark-json` Measures
+### What `--benchmark-json` Measures (`schema_version = 2`)
 
-1. **Environment & Platform State:** Windows build number, architecture, `x86-64-v3` ISA preflight (`AVX2` / `FMA` / `BMI2`), active system timer resolution (`NtQueryTimerResolution`), process resident & private memory (`GetProcessMemoryInfo`), and optional VB-CABLE internal sample rate / latency configuration.
-2. **Offline Real-Encoder & Packetizer Micro-Benchmark:** Drives the actual production `pipeline::convert` (24-bit MSB `i32` for LDAC; ±1 LSB TPDF-dithered 16-bit for AAC & SBC-XQ), actual production encoders (`libldac`, `fdk-aac`, safe Rust Bluedroid `codec::sbc`), and actual `pipeline::packetizer::Packetizer` over a deterministic 48 kHz stereo 4-tone harmonic signal (`440 Hz`, `2.2 kHz`, `9.8 kHz`, `16.5 kHz` at `-3 dBFS`, 32 warmup calls + `N` timed calls). Measures per-call latency distribution (`min` / `p50` / `p95` / `p99` / `max` / `avg` µs), real-time single-core CPU load %, packet rate, MTU packing efficiency, wire payload bitrate, and RSS delta across the timed hot loop.
-3. **Live Resident Telemetry (`live_session`):** When `bluecaster-core.exe` is actively running, connects read-only to the user's SDDL-protected IPC pipe (`Snapshot` + `diag.subscribe { link: true }`) and aggregates `LinkSample` / `EncodeLoad` metrics: negotiated codec, bitrate, packet rate, queue depth, packet drops, controller ACL backlog, AVDTP sink delay, RSSI, AFH usable channels, and live encode CPU load.
-4. **Sanitized Handover & Stream-Health Summary (`recent_log_telemetry`):** Aggregates numeric `handover[t3_a2dp_streaming]` stage latencies (`t0->t1` WinUSB switch, `t1->t2` HCI ready, `t2->t3` A2DP streaming) and `stream health` drop/CPU interval counts from local daily logs without copying any identifiers.
+1. **Environment & Platform State:** Windows build number, architecture, `x86-64-v3` ISA preflight (`AVX2` / `FMA` / `BMI2`), active system timer resolution (`NtQueryTimerResolution`), process resident & private memory (`GetProcessMemoryInfo`), `VirtualLock` physical RAM pinning capability (`virtual_lock_supported`), and optional VB-CABLE internal sample rate / latency configuration.
+2. **AVX2 SIMD TPDF vs. Scalar Audio DSP Micro-Benchmark (`simd_dsp`):** Measures runtime-dispatched `std::arch::x86_64` AVX2 TPDF quantization against the portable scalar fallback over 2,000 iterations of a 10 ms stereo 48 kHz round (`960` `f32` samples/round) for both `f32 -> i24` MSB-aligned `i32` (LDAC 990) and `f32 -> i16` (AAC VBR 5 / SBC-XQ).
+3. **High-Resolution Hardware Pacer Jitter (`hires_timer`):** Drives `win_sys::hires_timer::PhaseLockedPacer<HighResTimer>` (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + `< 50 µs` QPC spin-tail) across 60 live 5 ms ticks on the host OS, reporting measured wake jitter percentiles (`min` / `p50` / `p95` / `p99` / `max` / `avg` µs).
+4. **Offline Real-Encoder & Packetizer Micro-Benchmark (`offline_codecs`):** Drives the actual production `pipeline::convert` (AVX2 24-bit MSB TPDF `i32` for LDAC 990; AVX2 ±1 LSB 16-bit TPDF `i16` for AAC & SBC-XQ), actual production encoders (`libldac`, `fdk-aac`, safe Rust Bluedroid `codec::sbc`), and actual `pipeline::packetizer::Packetizer` over a deterministic 48 kHz stereo 4-tone harmonic signal (`440 Hz`, `2.2 kHz`, `9.8 kHz`, `16.5 kHz` at `-3 dBFS`, 32 warmup calls + `N` timed calls). Measures per-call latency distribution, real-time single-core CPU load %, packet rate, MTU packing efficiency, wire payload bitrate, and RSS delta across the timed hot loop.
+5. **Live Resident Telemetry (`live_session`):** When `bluecaster-core.exe` is actively running, connects read-only to the user's SDDL-protected IPC pipe (`Snapshot` + `diag.subscribe { link: true }`) and aggregates `LinkSample` / `EncodeLoad` metrics: negotiated codec, bitrate, packet rate, queue depth, packet drops, controller ACL backlog, AVDTP sink delay, RSSI, AFH usable channels, and live encode CPU load.
+6. **Sanitized Handover & Stream-Health Summary (`recent_log_telemetry`):** Aggregates numeric `handover[t3_a2dp_streaming]` stage latencies (`t0->t1` WinUSB switch, `t1->t2` HCI ready, `t2->t3` A2DP streaming) and `stream health` drop/CPU interval counts from local daily logs without copying any identifiers.
 
 ---
 
-## 2. Empirical Baseline Measurements (Reference Release Build)
+## 2. Empirical Baseline Measurements (`v2.0.0` Release Build)
 
 Measured directly with:
 
 ```powershell
-.\target\release\bluecaster-core.exe --benchmark-json --frames 500 --no-logs
+.\target\release\bluecaster-core.exe --benchmark-json --frames 500 --live-samples 0 --no-logs
 ```
 
 **Test Environment:**
-- **Binary:** `bluecaster-core.exe` `v3.1.5-beta.2` (`release`, `x86-64-v3`, `/guard:cf`, `DllCharacteristics = 0xC160`)
+- **Binary:** `bluecaster-core.exe` (`v2.0.0` release, `x86-64-v3`, `/guard:cf`, `DllCharacteristics = 0xC160`: `GUARD_CF`, `DYNAMIC_BASE`, `NX_COMPAT`, `HIGH_ENTROPY_VA`)
 - **OS:** Windows 10 Build `19045` (`x86_64`), system timer resolution `0.999 ms`
 - **CPU:** AMD Ryzen 9 5980HS (`x86-64-v3` supported: `AVX2`, `FMA`, `BMI2`)
+- **Physical RAM Pinning (`VirtualLock`):** `supported = true` (64 KiB `PinnedSlab` locked cleanly)
 - **Virtual Audio Endpoint:** VB-CABLE tuned to `48,000 Hz`, `2,048` max latency samples (`42.67 ms`)
-- **Process Baseline Footprint:** `8.48 MiB` Working Set (`8,888,320 B`), `2.76 MiB` Private Commit (`2,895,872 B`)
+- **Process Baseline Footprint:** `8.62 MiB` Working Set (`9,043,968 B`), `2.79 MiB` Private Commit (`2,928,640 B`)
 
-### Offline Convert + Encode + Packetize Results (`48 kHz` Stereo, `667 B` Media MTU, `500` Timed Calls)
+### 2.1 AVX2 SIMD TPDF vs. Scalar Audio DSP (`960` Samples = 10 ms @ 48 kHz Stereo, `2,000` Rounds)
+
+| Conversion Path | AVX2 SIMD (`µs`/round) | Scalar Fallback (`µs`/round) | Measured Speedup |
+|---|---:|---:|---:|
+| **`f32 -> i24` MSB TPDF** (`LDAC 990` `S32`) | **`0.270 µs`** | `2.545 µs` | **`9.43×`** |
+| **`f32 -> i16` TPDF** (`AAC VBR 5` / `SBC-XQ`) | **`0.289 µs`** | `2.010 µs` | **`6.96×`** |
+
+### 2.2 Hardware Pacer & Virtual-Clock Drift Verification
+
+| Measurement | Test Condition | Measured Result |
+|---|---|---|
+| **Live Windows `HighResTimer` Wake Jitter** | `60` real `5 ms` ticks (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + `< 50 µs` QPC spin-tail, normal CLI priority) | `min 0.0 µs` · **`p50 123.2 µs` (`0.12 ms`)** · `p95 392.2 µs` · `p99 407.7 µs` · `max 464.6 µs` (`avg 149.7 µs`) |
+| **Accelerated 1-Hour Rational Phase-Lock Drift** | `e2e_mock_hci`: `675,000` LDAC packets (`256 / 48,000 s`) & `360,000` `10 ms` rounds under synthetic wakeup jitter | **`< 0.1 ms`** (`0 ns` rational rounding error on `u128` phase anchor) |
+
+*Note on live final-tick delta:* Because `PhaseLockedPacer` anchors tick `k` to `epoch + k * period` rather than chaining `now + period`, scheduling jitter on tick `k` never accumulates into tick `k + 1` (the `355.2 µs` end-of-run delta reflects single-tick normal-priority Windows scheduler latency on tick 60, not cumulative clock drift).
+
+### 2.3 Offline Convert + Encode + Packetize Results (`48 kHz` Stereo, `667 B` Media MTU, `500` Timed Calls)
 
 | Profile | PCM Input | Configured Bitrate | Measured Wire Payload | Packet Rate | Avg / Max Packet | Frames / Pkt | Encode Latency (`p50` / `p95` / `p99`) | Real-Time CPU Load | Hot-Loop RSS Delta |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **LDAC 990** (`libldac`, `EQMID_HQ`) | 24-bit MSB `i32` | `990 kbps` | `991.50 kbps` | `187.50 pkt/s` | `661.0 B` / `661 B` | `2.00` | **`5.4` / `5.5` / `5.5 µs`** (`avg 5.42 µs`) | **`0.203%`** | `+8 KiB` (initial page fault) |
-| **AAC VBR 5** (`fdk-aac`, Afterburner, `20 kHz` BW) | 16-bit TPDF `i16` | `250 kbps` cap (`244.1 kbps` AU peak + `16 B` LATM reserve) | `145.58 kbps` *(VBR 5 on 4-tone signal)* | `46.88 pkt/s` | `388.2 B` / `400 B` | `1.00` | **`188.1` / `195.4` / `198.2 µs`** (`avg 187.44 µs`) | **`0.879%`** | **`0 B`** |
-| **SBC-XQ** (Rust Bluedroid, Dual-Ch BP `43`) | 16-bit TPDF `i16` | `552 kbps` | `553.00 kbps` | `125.25 pkt/s` | `551.9 B` / `553 B` | `2.99` | **`2.6` / `2.7` / `2.7 µs`** (`avg 2.63 µs`) | **`0.099%`** | **`0 B`** |
+| **LDAC 990** (`libldac`, `EQMID_HQ`) | AVX2 24-bit MSB TPDF `i32` | `990 kbps` | `991.50 kbps` | `187.50 pkt/s` | `661.0 B` / `661 B` (`677 B` ACL `<= 2-DH5`) | `2.00` | **`5.8` / `7.2` / `7.4 µs`** (`avg 6.17 µs`) | **`0.231%`** | `+8 KiB` (initial page fault) |
+| **AAC VBR 5** (`fdk-aac`, Afterburner, `20 kHz` BW) | AVX2 16-bit TPDF `i16` | `250 kbps` cap (`244.1 kbps` AU peak + `16 B` LATM reserve) | `145.56 kbps` *(VBR 5 on 4-tone signal)* | `46.88 pkt/s` | `388.2 B` / `400 B` | `1.00` | **`180.5` / `191.8` / `209.8 µs`** (`avg 181.58 µs`) | **`0.851%`** | **`0 B`** |
+| **SBC-XQ** (Rust Bluedroid, Dual-Ch BP `43`) | AVX2 16-bit TPDF `i16` | `552 kbps` | `553.00 kbps` | `125.25 pkt/s` | `551.9 B` / `553 B` (`569 B` ACL `<= 2-DH5`) | `2.99` | **`2.1` / `2.1` / `2.2 µs`** (`avg 2.09 µs`) | **`0.078%`** | **`0 B`** |
 
-*Note on call granularity:* One `LDAC` / `SBC-XQ` encode call processes `128` PCM frames (`2.67 ms` of audio), whereas one `AAC-LC` encode call processes `1,024` PCM frames (`21.33 ms` of audio). Accordingly, `188.1 µs` per `21.33 ms` AAC access unit corresponds to `0.879%` of a single CPU core.
+*Note on call granularity:* One `LDAC` / `SBC-XQ` encode call processes `128` PCM frames (`2.67 ms` of audio), whereas one `AAC-LC` encode call processes `1,024` PCM frames (`21.33 ms` of audio). Accordingly, `180.5 µs` per `21.33 ms` AAC access unit corresponds to `0.851%` of a single CPU core.
 
 ---
 

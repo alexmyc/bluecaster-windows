@@ -92,8 +92,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{JoinHandle, Thread};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use btstack_sys::consts::{
@@ -105,6 +104,7 @@ use nusb::descriptors::TransferType;
 use nusb::transfer::{Buffer, Bulk, ControlIn, ControlOut, ControlType, In, Interrupt, Out, Recipient, TransferError};
 use nusb::{Device, DeviceInfo, Endpoint, Interface, MaybeFuture, Speed};
 use win_sys::usb_isoch::{self, Event, IsochIn, IsochOut, Win32Error};
+use win_sys::winusb_ring::{OverlappedBulkTxRing, SubmitOutcome, TxCompletion};
 
 use crate::reassembly::Reassembler;
 
@@ -587,10 +587,11 @@ struct Opened {
     command_recycle_rx: mpsc::Receiver<Vec<u8>>,
     /// A command is with the writer (BTstack: one at a time)
     command_in_flight: Arc<AtomicBool>,
-    /// The ACL / ISO writer, woken by unpark; transfer buffers come back
-    acl_tx: mpsc::Sender<Buffer>,
-    acl_recycle_rx: mpsc::Receiver<Buffer>,
-    acl_writer: Thread,
+    /// Pre-allocated lock-free SPSC byte ring feeding the Overlapped WinUSB TX
+    /// descriptor ring (length-prefixed `u16 LE + payload`, zero heap allocations).
+    acl_tx: rtrb::Producer<u8>,
+    /// Auto-reset Win32 Event waking the Overlapped WinUSB TX thread on new packet or stop.
+    acl_wake: Arc<Event>,
     upstream: Upstream,
     /// The controller runs its bootloader: events on the bulk IN pipe, no
     /// HCI Reset on close
@@ -1496,13 +1497,15 @@ impl HciBackend for UsbTransport {
         let command_in_flight = Arc::new(AtomicBool::new(false));
         let (command_tx, command_rx) = mpsc::channel::<(u8, Vec<u8>)>();
         let (command_recycle_tx, command_recycle_rx) = mpsc::channel::<Vec<u8>>();
-        let (acl_tx, acl_rx) = mpsc::channel::<Buffer>();
-        let (acl_recycle_tx, acl_recycle_rx) = mpsc::channel::<Buffer>();
-        // Pre-warm the ACL OUT buffer pool so BTstack performs zero heap
-        // allocations on the hot audio path starting from ACL packet #1.
-        for _ in 0..ACL_OUT_TRANSFERS {
-            let _ = acl_recycle_tx.send(Buffer::new(ACL_TRANSFER_SIZE));
-        }
+        // Pre-allocated lock-free SPSC byte ring + VirtualLock-pinned Overlapped WinUSB TX ring:
+        // zero heap allocations per ACL/ISO packet from BTstack to `WinUsb_WritePipe`.
+        drop(acl_out);
+        let (acl_tx, acl_rx) = rtrb::RingBuffer::<u8>::new(ACL_OUT_TRANSFERS * ACL_TRANSFER_SIZE * 2);
+        let acl_wake = Arc::new(Event::new(false).map_err(|e| format!("failed to create ACL TX wake event: {e}"))?);
+        let acl_ring = OverlappedBulkTxRing::new(interface.clone(), acl_out_addr, ACL_OUT_TRANSFERS, ACL_TRANSFER_SIZE)
+            .map_err(|e| {
+                format!("failed to initialize Overlapped WinUSB TX ring on 0x{acl_out_addr:02x}: error {e}")
+            })?;
         let mut threads = Vec::new();
         let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
             std::thread::Builder::new().name(name.into()).spawn(f).map_err(|e| e.to_string())
@@ -1544,21 +1547,18 @@ impl HciBackend for UsbTransport {
                 }),
             )?);
         }
-        let acl_writer = {
-            let (stop, upstream) = (stop.clone(), upstream.clone());
-            let t = spawn(
+        {
+            let (stop, upstream, wake) = (stop.clone(), upstream.clone(), acl_wake.clone());
+            threads.push(spawn(
                 "usb-acl-out",
                 Box::new(move || {
                     // Media data has a deadline: a busy PC must not hold
                     // the writer back
                     let _priority = crate::thread_priority("USB ACL writer");
-                    acl_writer_loop(&mut acl_out, acl_rx, acl_recycle_tx, &stop, &upstream)
+                    acl_writer_ring_loop(acl_ring, acl_rx, &wake, &stop, &upstream)
                 }),
-            )?;
-            let thread = t.thread().clone();
-            threads.push(t);
-            thread
-        };
+            )?);
+        }
         self.opened = Some(Opened {
             interface,
             event_addr,
@@ -1568,8 +1568,7 @@ impl HciBackend for UsbTransport {
             command_recycle_rx,
             command_in_flight,
             acl_tx,
-            acl_recycle_rx,
-            acl_writer,
+            acl_wake,
             upstream,
             bootloader,
             threads,
@@ -1593,10 +1592,10 @@ impl HciBackend for UsbTransport {
         }
         opened.stop.store(true, Ordering::Release);
         // The command writer finishes the command it has (bounded by its
-        // timeout); the ACL writer cancels its transfers
+        // timeout); the Overlapped WinUSB TX writer aborts & drains its slabs.
         drop(opened.command_tx);
         drop(opened.acl_tx);
-        opened.acl_writer.unpark();
+        opened.acl_wake.set();
         for t in opened.threads {
             let name = t.thread().name().unwrap_or("?").to_owned();
             if t.join().is_err() {
@@ -1768,19 +1767,32 @@ impl HciBackend for UsbTransport {
                     le16(packet) & 0x0FFF,
                     packet.len()
                 );
-                let mut buf = o
-                    .acl_recycle_rx
-                    .try_recv()
-                    .ok()
-                    .filter(|b| b.capacity() >= packet.len())
-                    .unwrap_or_else(|| Buffer::new(packet.len().max(ACL_TRANSFER_SIZE)));
-                buf.clear();
-                buf.extend_from_slice(packet);
-                if o.acl_tx.send(buf).is_err() {
+                if packet.is_empty() || packet.len() > ACL_TRANSFER_SIZE {
                     return false;
                 }
-                o.acl_writer.unpark();
-                // Copied: BTstack may reuse its buffer and send the next one
+                let needed = 2 + packet.len();
+                let Ok(mut chunk) = o.acl_tx.write_chunk(needed) else {
+                    tracing::warn!(target: "hci", "USB: ACL TX lock-free ring full, dropping {}-byte packet", packet.len());
+                    return false;
+                };
+                let len_bytes = (packet.len() as u16).to_le_bytes();
+                let (a, b) = chunk.as_mut_slices();
+                let mut written = 0usize;
+                let mut copy_bytes = |src: &[u8]| {
+                    for &byte in src {
+                        if written < a.len() {
+                            a[written] = byte;
+                        } else {
+                            b[written - a.len()] = byte;
+                        }
+                        written += 1;
+                    }
+                };
+                copy_bytes(&len_bytes);
+                copy_bytes(packet);
+                chunk.commit_all();
+                o.acl_wake.set();
+                // Copied into the lock-free ring: BTstack may reuse its buffer immediately.
                 o.upstream.packet_sent();
                 true
             }
@@ -2039,130 +2051,163 @@ fn write_failure(packet_type: u8, e: &TransferError) -> WriteFailure {
     if packet_type == HCI_COMMAND_DATA_PACKET || device_gone(e) { WriteFailure::Fatal } else { WriteFailure::Dropped }
 }
 
-/// Wakes the ACL writer when one of its transfers completes
-struct ThreadWaker(Thread);
-
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
+/// Reads one length-prefixed ACL/ISO packet from the lock-free SPSC byte ring
+/// into `scratch` with zero heap allocations. Returns `Some(len)` if a complete
+/// packet was popped, or `None` if empty.
+fn pop_acl_packet(rx: &mut rtrb::Consumer<u8>, scratch: &mut [u8; ACL_TRANSFER_SIZE]) -> Option<usize> {
+    let avail = rx.slots();
+    if avail < 2 {
+        return None;
     }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
+    let len = {
+        let chunk = rx.read_chunk(2).ok()?;
+        let (a, b) = chunk.as_slices();
+        let b0 = a[0];
+        let b1 = if a.len() >= 2 { a[1] } else { b[0] };
+        let l = u16::from_le_bytes([b0, b1]) as usize;
+        if avail < 2 + l {
+            return None;
+        }
+        chunk.commit_all();
+        l
+    };
+    if len == 0 || len > ACL_TRANSFER_SIZE {
+        return None;
     }
+    let chunk = rx.read_chunk(len).ok()?;
+    let (a, b) = chunk.as_slices();
+    scratch[..a.len()].copy_from_slice(a);
+    scratch[a.len()..len].copy_from_slice(b);
+    chunk.commit_all();
+    Some(len)
 }
 
-/// Writes ACL / ISO packets in the order BTstack hands them over, up to
-/// [`ACL_OUT_TRANSFERS`] at a time. BTstack already had them as sent
-/// ([`UsbTransport::send`]). Writes have no timeout, as v1's: a controller
-/// may hold data for a while (a link going down, the air busy), which is not
-/// a failure. The thread sleeps until a packet comes ([`UsbTransport::send`]
-/// unparks it) or a transfer completes (the waker).
-fn acl_writer_loop(
-    ep: &mut Endpoint<Bulk, Out>,
-    rx: mpsc::Receiver<Buffer>,
-    recycle: mpsc::Sender<Buffer>,
+/// Zero-allocation Overlapped WinUSB bulk OUT writer thread.
+///
+/// Consumes length-prefixed ACL/ISO packets from the lock-free `rtrb` byte ring,
+/// copies each directly into a pre-allocated `VirtualLock`-pinned slab in
+/// [`OverlappedBulkTxRing`], submits `WinUsb_WritePipe` asynchronously, and
+/// reaps completions via event signaling (bypassing `nusb`'s IOCP cleanly).
+fn acl_writer_ring_loop(
+    mut ring: OverlappedBulkTxRing,
+    mut rx: rtrb::Consumer<u8>,
+    wake: &Event,
     stop: &AtomicBool,
     upstream: &Upstream,
 ) {
-    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    let mut open = true;
-    // Submit times of the transfers in flight (they complete in order)
-    let mut submitted: VecDeque<Instant> = VecDeque::with_capacity(ACL_OUT_TRANSFERS);
-    let addr = ep.endpoint_address();
-    tracing::debug!("USB: ACL writer started (0x{addr:02x}, up to {ACL_OUT_TRANSFERS} in flight)");
-    while !stop.load(Ordering::Acquire) {
-        while open && ep.pending() < ACL_OUT_TRANSFERS {
-            match rx.try_recv() {
-                Ok(buf) => {
-                    ep.submit(buf);
-                    submitted.push_back(Instant::now());
-                    ACL_OUT_PENDING_MAX.fetch_max(ep.pending() as u64, Ordering::Relaxed);
-                    STATS.acl_out_pending_max.fetch_max(ep.pending() as u64, Ordering::Relaxed);
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => open = false,
-            }
-        }
-        if ep.pending() == 0 {
-            if !open {
-                break;
-            }
-            std::thread::park_timeout(POLL);
-            continue;
-        }
-        let Poll::Ready(c) = ep.poll_next_complete(&mut cx) else {
-            std::thread::park_timeout(POLL);
-            continue;
-        };
-        let len = c.actual_len;
-        let handle = acl_handle(&c.buffer);
-        let _ = recycle.send(c.buffer);
-        if let Some(at) = submitted.pop_front() {
-            ACL_OUT_LATENCY_US.fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
-            tracing::trace!("USB: ACL out on 0x{addr:02x} done, {len} bytes, {:?}, {:?}", at.elapsed(), c.status);
-        }
-        let Err(e) = c.status else {
-            Stats::add(&STATS.acl_out, 1);
-            Stats::add(&STATS.acl_out_bytes, len);
-            continue;
-        };
-        Stats::add(&STATS.out_errors, 1);
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-        tracing::debug!("USB: ACL write on 0x{addr:02x} failed: {e:?} ({len} bytes, {} more pending)", ep.pending());
-        if write_failure(HCI_ACL_DATA_PACKET, &e) == WriteFailure::Fatal {
-            upstream.fail(&format!("ACL write: {e}"));
-            break;
-        }
-        let mut dropped = vec![handle];
-        if matches!(e, TransferError::Stall) {
-            // The writes behind it fail as well, and every later one until
-            // the pipe is cleared
-            dropped.extend(cancel_out(ep, &recycle));
-            submitted.clear();
-            tracing::warn!(target: "hci", "USB: ACL write failed ({e}), {} packet(s) dropped", dropped.len());
-            if let Err(e) = ep.clear_halt().wait() {
-                tracing::warn!(target: "hci", "USB: clearing the ACL out pipe failed: {e}");
-            } else {
-                tracing::debug!("USB: ACL out pipe 0x{addr:02x} cleared after a stall");
-            }
-        } else {
-            tracing::warn!(target: "hci", "USB: ACL write failed ({e}), packet dropped");
-        }
-        // BTstack counted these as held by the controller, which never got
-        // them and so never reports them completed: without this, each one
-        // takes a controller buffer for as long as the link lasts (#616)
-        if let Some(event) = completed_packets_event(&dropped) {
-            upstream.deliver(HCI_EVENT_PACKET, &event);
-        }
-    }
-    let cancelled = cancel_out(ep, &recycle);
-    tracing::debug!("USB: ACL writer stopped ({} write(s) cancelled)", cancelled.len());
-}
+    let mut scratch = [0u8; ACL_TRANSFER_SIZE];
+    let addr = ring.pipe_id();
+    tracing::debug!(
+        "USB: Overlapped WinUSB ACL writer started (0x{addr:02x}, {} pinned slots / {})",
+        ring.locked_slots(),
+        ring.capacity()
+    );
 
-/// Cancels the pending OUT transfers and waits for them; returns the
-/// handles of those that failed (the controller did not get them)
-fn cancel_out(ep: &mut Endpoint<Bulk, Out>, recycle: &mpsc::Sender<Buffer>) -> Vec<u16> {
-    let mut failed = Vec::new();
-    ep.cancel_all();
-    while ep.pending() > 0 {
-        match ep.wait_next_complete(Duration::from_secs(1)) {
-            Some(c) => {
-                if c.status.is_err() {
-                    failed.push(acl_handle(&c.buffer));
-                }
-                let _ = recycle.send(c.buffer);
+    let handle_completion = |c: TxCompletion, ring: &mut OverlappedBulkTxRing| -> bool {
+        ACL_OUT_LATENCY_US.fetch_max(c.latency_us, Ordering::Relaxed);
+        match c.status {
+            Ok(()) => {
+                Stats::add(&STATS.acl_out, 1);
+                Stats::add(&STATS.acl_out_bytes, c.actual_len);
+                true
             }
-            None => {
-                tracing::warn!(target: "hci", "USB: a cancelled ACL write did not return");
+            Err(e) => {
+                Stats::add(&STATS.out_errors, 1);
+                if stop.load(Ordering::Acquire) {
+                    return false;
+                }
+                tracing::debug!(
+                    "USB: Overlapped ACL write on 0x{addr:02x} failed: win32 error {e} ({} B, {} pending)",
+                    c.actual_len,
+                    ring.pending()
+                );
+                if win_sys::winusb_ring::is_device_gone(e) {
+                    upstream.fail(&format!("ACL write: device gone (win32 error {e})"));
+                    return false;
+                }
+                let mut dropped = vec![c.acl_handle];
+                if win_sys::winusb_ring::is_pipe_stall(e) {
+                    dropped.extend(ring.abort_and_drain());
+                    tracing::warn!(
+                        target: "hci",
+                        "USB: ACL write stalled (error {e}), {} packet(s) dropped; resetting pipe",
+                        dropped.len()
+                    );
+                    if let Err(re) = ring.reset_pipe() {
+                        tracing::warn!(target: "hci", "USB: WinUsb_ResetPipe failed on 0x{addr:02x}: error {re}");
+                    }
+                } else {
+                    tracing::warn!(target: "hci", "USB: ACL write failed (error {e}), packet dropped");
+                }
+                if let Some(event) = completed_packets_event(&dropped) {
+                    upstream.deliver(HCI_EVENT_PACKET, &event);
+                }
+                true
+            }
+        }
+    };
+
+    while !stop.load(Ordering::Acquire) {
+        // 1. Reap any already-finished overlapped completions non-blockingly.
+        let mut keep_going = true;
+        while let Some(c) = ring.poll_oldest() {
+            if !handle_completion(c, &mut ring) {
+                keep_going = false;
                 break;
             }
         }
+        if !keep_going {
+            break;
+        }
+
+        // 2. Submit as many queued packets as free pinned overlapped slabs allow.
+        while ring.has_free_slot() {
+            let Some(len) = pop_acl_packet(&mut rx, &mut scratch) else {
+                break;
+            };
+            match ring.try_submit(&scratch[..len]) {
+                Ok(SubmitOutcome::Pending) => {
+                    let pending = ring.pending() as u64;
+                    ACL_OUT_PENDING_MAX.fetch_max(pending, Ordering::Relaxed);
+                    STATS.acl_out_pending_max.fetch_max(pending, Ordering::Relaxed);
+                }
+                Ok(SubmitOutcome::CompletedImmediately(c)) => {
+                    if !handle_completion(c, &mut ring) {
+                        keep_going = false;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let acl_h = acl_handle(&scratch[..len]);
+                    if !handle_completion(
+                        TxCompletion { acl_handle: acl_h, actual_len: 0, latency_us: 0, status: Err(e) },
+                        &mut ring,
+                    ) {
+                        keep_going = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !keep_going {
+            break;
+        }
+
+        // 3. Exit cleanly if producer disconnected and all transfers drained.
+        if ring.pending() == 0 && rx.is_abandoned() && rx.slots() == 0 {
+            break;
+        }
+
+        // 4. Wait on EITHER oldest overlapped event OR new-packet/stop wake event.
+        if ring.wait_io_or_wake(wake, POLL)
+            && let Some(c) = ring.poll_oldest()
+            && !handle_completion(c, &mut ring)
+        {
+            break;
+        }
     }
-    failed
+    let cancelled = ring.abort_and_drain();
+    tracing::debug!("USB: Overlapped WinUSB ACL writer stopped ({} write(s) cancelled)", cancelled.len());
 }
 
 /// The connection handle of an ACL / ISO packet (without its flags)

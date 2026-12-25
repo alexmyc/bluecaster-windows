@@ -1074,6 +1074,7 @@ version = "3.1.5-beta.2"
 dependencies = [
  "btstack-sys",
  "nusb",
+ "rtrb",
  "tracing",
  "win-sys",
 ]
@@ -1947,6 +1948,7 @@ dependencies = [
  "proptest",
  "rtrb",
  "tracing",
+ "win-sys",
 ]
 
 [[package]]

@@ -113,7 +113,23 @@ pub struct PipelineConfig {
     pub software_gain: Option<Arc<AtomicU32>>,
 }
 
+/// Pads an atomic or hot-path state field to its own 64-byte CPU cache line
+/// (`#[repr(align(64))]`) to eliminate false sharing between the WASAPI capture
+/// producer thread and the encode / HCI TX consumer threads.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub struct CachePadded<T>(pub T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// The capture thread's end: copies captured audio into the ring
+#[repr(align(64))]
 pub struct CaptureInput {
     producer: rtrb::Producer<u8>,
     encode_thread: Thread,
@@ -179,17 +195,22 @@ impl CaptureInput {
 }
 
 struct Control {
-    stop: AtomicBool,
+    stop: CachePadded<AtomicBool>,
     /// Drop buffered audio and restart timestamps (after a reconnect)
-    reset: AtomicBool,
+    reset: CachePadded<AtomicBool>,
     /// Captured buffers dropped because the ring was full, since the
-    /// encode thread last reported them
-    overflows: AtomicU32,
+    /// encode thread last reported them (written by capture producer, read/swapped
+    /// by encode consumer — isolated on its own 64-byte cache line).
+    overflows: CachePadded<AtomicU32>,
 }
 
 impl Control {
     fn new() -> Arc<Control> {
-        Arc::new(Control { stop: AtomicBool::new(false), reset: AtomicBool::new(false), overflows: AtomicU32::new(0) })
+        Arc::new(Control {
+            stop: CachePadded(AtomicBool::new(false)),
+            reset: CachePadded(AtomicBool::new(false)),
+            overflows: CachePadded(AtomicU32::new(0)),
+        })
     }
 
     /// Logs the capture ring overflows every [`OVERFLOW_REPORT_INTERVAL`]
@@ -488,13 +509,21 @@ fn encode_thread(
     // ~10 ms rounds, at least 128 frames (v1)
     let round_frames = (input.sample_rate as usize / 100).max(128);
 
-    // Preallocated: one round read and converted, plus the rest of the last
+    // Preallocated: one round read and converted, plus the rest of the last.
+    // Backing slices are pinned in physical RAM via `VirtualLock` (degrading
+    // gracefully if working-set quota is reached) so the MMCSS Pro Audio thread
+    // never stalls on a page fault.
+    // Drop order guarantee: `_lock_*` guards are declared AFTER their backing
+    // `Vec`s so Rust drops them (calling `VirtualUnlock`) BEFORE deallocation.
     let mut read_buf = vec![0u8; round_frames * frame_bytes];
     let cap = (round_frames + per_encode) * out_ch;
     let mut pcm16: Vec<i16> = if fmt == PcmFormat::I16 { Vec::with_capacity(cap) } else { Vec::new() };
     let mut pcm32: Vec<i32> = if fmt == PcmFormat::I32 { Vec::with_capacity(cap) } else { Vec::new() };
     let mut dither = convert::TpdfDither::default();
     let mut encoded = vec![0u8; encoder.max_output_bytes().max(4096)];
+    let _lock_read = win_sys::mem_lock::LockedRegion::try_lock_slice(&read_buf, "pipeline.read_buf");
+    let _lock_encoded = win_sys::mem_lock::LockedRegion::try_lock_slice(&encoded, "pipeline.encoded");
+    let mut hires_timer = win_sys::hires_timer::HighResTimer::new().ok();
     // The playback EQ, and one round of audio as float for it
     let mut eq = media_eq.map(|h| eq::EqProcessor::new(h, input.sample_rate, out_ch));
     // Crossfeed, for stereo only
@@ -642,7 +671,11 @@ fn encode_thread(
                     abr_round(encoder.as_mut(), &sink, abr_per_packet(kind), depth, depth, 0, &mut abr_last);
                     publish_live(encoder.as_ref(), &sink, &mut live);
                 }
-                std::thread::park_timeout(HOLD_POLL);
+                if let Some(t) = hires_timer.as_mut() {
+                    t.sleep_precise_ns(HOLD_POLL.as_nanos() as u64);
+                } else {
+                    std::thread::park_timeout(HOLD_POLL);
+                }
                 continue;
             }
         }
@@ -650,9 +683,14 @@ fn encode_thread(
             if sink.is_streaming() {
                 window.empty_waits += 1;
             }
+            // Keep `park_timeout` here so `CaptureInput::push`'s `unpark()` wakes
+            // the encode thread in <5 µs as soon as the next WASAPI block arrives.
             std::thread::park_timeout(Duration::from_millis(10));
             continue;
         }
+        // Feed closed-loop RF congestion signal into the packetizer so multi-frame
+        // codecs dynamically coalesce up to the EDR slot ceiling during congestion.
+        packetizer.set_congestion_coalesce(sink.stats().rf_congested());
         if sink.is_streaming() {
             let now = Instant::now();
             if let Some(last) = last_round.replace(now) {
@@ -853,7 +891,10 @@ fn convert_round(
                 Some(d) => convert::append_i16_dithered(raw, sample, in_ch, out_ch, d, pcm16),
                 None => convert::append_i16(raw, sample, in_ch, out_ch, pcm16),
             },
-            PcmFormat::I32 => convert::append_i32(raw, sample, in_ch, out_ch, pcm32),
+            PcmFormat::I32 => match dither {
+                Some(d) => convert::append_i32_dithered(raw, sample, in_ch, out_ch, d, pcm32),
+                None => convert::append_i32(raw, sample, in_ch, out_ch, pcm32),
+            },
         }
         return;
     }
@@ -901,7 +942,10 @@ fn convert_round(
             Some(d) => convert::append_f32_as_i16_dithered(buf, d, pcm16),
             None => convert::append_f32_as_i16(buf, pcm16),
         },
-        PcmFormat::I32 => convert::append_f32_as_i32(buf, pcm32),
+        PcmFormat::I32 => match dither {
+            Some(d) => convert::append_f32_as_i32_dithered(buf, d, pcm32),
+            None => convert::append_f32_as_i32(buf, pcm32),
+        },
     }
 }
 

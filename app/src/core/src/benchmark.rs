@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use codec::{CodecKind, EncoderConfig, Pcm, PcmFormat, PeerParams, Quality};
 use ipc::{ClientMessage, Event, LinkSample, Method, PROTOCOL_VERSION, ServerMessage, StreamState};
-use pipeline::convert::{SampleType, TpdfDither, append_i16_dithered, append_i32};
+use pipeline::convert::{SampleType, TpdfDither, append_i16_dithered, append_i32_dithered};
 use pipeline::packetizer::Packetizer;
 use serde::Serialize;
 
@@ -46,9 +46,34 @@ pub struct BenchmarkReport {
     pub schema_version: u32,
     pub binary_version: String,
     pub environment: EnvironmentInfo,
+    pub simd_dsp: SimdDspBenchmark,
+    pub hires_timer: HiResTimerBenchmark,
+    pub virtual_lock_supported: bool,
     pub offline_codecs: Vec<CodecBenchmarkResult>,
     pub live_session: Option<LiveSessionSummary>,
     pub recent_log_telemetry: Option<LogTelemetrySummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SimdDspBenchmark {
+    pub avx2_detected: bool,
+    pub samples_per_round: usize,
+    pub iterations: usize,
+    pub f32_to_i24_avx2_us_per_round: f64,
+    pub f32_to_i24_scalar_us_per_round: f64,
+    pub f32_to_i24_speedup_x: f64,
+    pub f32_to_i16_avx2_us_per_round: f64,
+    pub f32_to_i16_scalar_us_per_round: f64,
+    pub f32_to_i16_speedup_x: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HiResTimerBenchmark {
+    pub available: bool,
+    pub ticks: usize,
+    pub period_us: u64,
+    pub wake_jitter_us: LatencyDistributionUs,
+    pub cumulative_drift_us: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -253,6 +278,9 @@ fn build_report(opts: &CliOptions) -> Result<BenchmarkReport, String> {
         vb_cable_max_latency_samples: vb.as_ref().map(|v| v.1),
     };
 
+    let simd_dsp = run_simd_dsp_benchmark(2_000);
+    let hires_timer = run_hires_timer_benchmark(60, 5_000);
+    let virtual_lock_supported = win_sys::mem_lock::PinnedSlab::new(64 * 1024, "benchmark_probe").is_locked();
     let offline_codecs = run_offline_suite(opts.timed_calls)?;
 
     let live_session = if opts.live_samples > 0 { query_live_session(opts.live_samples) } else { None };
@@ -267,13 +295,118 @@ fn build_report(opts: &CliOptions) -> Result<BenchmarkReport, String> {
     };
 
     Ok(BenchmarkReport {
-        schema_version: 1,
+        schema_version: 2,
         binary_version: env!("CARGO_PKG_VERSION").to_string(),
         environment,
+        simd_dsp,
+        hires_timer,
+        virtual_lock_supported,
         offline_codecs,
         live_session,
         recent_log_telemetry,
     })
+}
+
+/// Benchmarks AVX2 SIMD TPDF vs portable scalar TPDF PCM conversion over
+/// 10 ms stereo 48 kHz rounds (`960` f32 samples per round).
+pub fn run_simd_dsp_benchmark(iterations: usize) -> SimdDspBenchmark {
+    use std::hint::black_box;
+    use win_sys::simd_dsp::{
+        SimdTpdfState, avx2_available, convert_f32_to_i16_tpdf, convert_f32_to_i16_tpdf_scalar,
+        convert_f32_to_i24_msb_tpdf, convert_f32_to_i24_msb_tpdf_scalar,
+    };
+
+    const SAMPLES_PER_ROUND: usize = 960; // 480 stereo frames = 10 ms @ 48 kHz
+    let iterations = iterations.max(10);
+    let src: Vec<f32> = (0..SAMPLES_PER_ROUND)
+        .map(|i| {
+            let t = i as f32 / 48_000.0;
+            (t * 440.0 * std::f32::consts::TAU).sin() * 0.5
+        })
+        .collect();
+    let mut dst_i24 = vec![0i32; SAMPLES_PER_ROUND];
+    let mut dst_i16 = vec![0i16; SAMPLES_PER_ROUND];
+    let mut state = SimdTpdfState::default();
+
+    // Warmup both kernels.
+    for _ in 0..32 {
+        convert_f32_to_i24_msb_tpdf(black_box(&src), black_box(&mut dst_i24), &mut state);
+        convert_f32_to_i16_tpdf(black_box(&src), black_box(&mut dst_i16), &mut state);
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..iterations {
+        convert_f32_to_i24_msb_tpdf(black_box(&src), black_box(&mut dst_i24), &mut state);
+    }
+    let i24_avx2_us = t0.elapsed().as_secs_f64() * 1e6 / iterations as f64;
+
+    let t1 = Instant::now();
+    for _ in 0..iterations {
+        convert_f32_to_i24_msb_tpdf_scalar(black_box(&src), black_box(&mut dst_i24), &mut state);
+    }
+    let i24_scalar_us = t1.elapsed().as_secs_f64() * 1e6 / iterations as f64;
+
+    let t2 = Instant::now();
+    for _ in 0..iterations {
+        convert_f32_to_i16_tpdf(black_box(&src), black_box(&mut dst_i16), &mut state);
+    }
+    let i16_avx2_us = t2.elapsed().as_secs_f64() * 1e6 / iterations as f64;
+
+    let t3 = Instant::now();
+    for _ in 0..iterations {
+        convert_f32_to_i16_tpdf_scalar(black_box(&src), black_box(&mut dst_i16), &mut state);
+    }
+    let i16_scalar_us = t3.elapsed().as_secs_f64() * 1e6 / iterations as f64;
+
+    SimdDspBenchmark {
+        avx2_detected: avx2_available(),
+        samples_per_round: SAMPLES_PER_ROUND,
+        iterations,
+        f32_to_i24_avx2_us_per_round: round3(i24_avx2_us),
+        f32_to_i24_scalar_us_per_round: round3(i24_scalar_us),
+        f32_to_i24_speedup_x: if i24_avx2_us > 0.0 { round2(i24_scalar_us / i24_avx2_us) } else { 1.0 },
+        f32_to_i16_avx2_us_per_round: round3(i16_avx2_us),
+        f32_to_i16_scalar_us_per_round: round3(i16_scalar_us),
+        f32_to_i16_speedup_x: if i16_avx2_us > 0.0 { round2(i16_scalar_us / i16_avx2_us) } else { 1.0 },
+    }
+}
+
+/// Measures real Windows `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + QPC spin-tail
+/// wake jitter (`min`/`p50`/`p95`/`p99`/`max`/`avg` µs) and cumulative drift.
+pub fn run_hires_timer_benchmark(ticks: usize, period_us: u64) -> HiResTimerBenchmark {
+    use win_sys::hires_timer::{HighResTimer, PacingClock, PhaseLockedPacer};
+    let ticks = ticks.max(5);
+    let period_ns = period_us.saturating_mul(1_000);
+    let Ok(timer) = HighResTimer::new() else {
+        return HiResTimerBenchmark {
+            available: false,
+            ticks: 0,
+            period_us,
+            wake_jitter_us: LatencyDistributionUs { min: 0.0, p50: 0.0, p95: 0.0, p99: 0.0, max: 0.0, avg: 0.0 },
+            cumulative_drift_us: 0.0,
+        };
+    };
+    let mut pacer = PhaseLockedPacer::from_rational_ns(timer, u128::from(period_ns), 1);
+    // Warm up 2 ticks so timer handle and CPU P-state settle.
+    let _ = pacer.wait_next();
+    let _ = pacer.wait_next();
+    pacer.reset();
+    let start_ns = pacer.epoch_ns();
+    let mut jitter_ns = Vec::with_capacity(ticks);
+    for _ in 0..ticks {
+        let (_actual_ns, err_ns) = pacer.wait_next();
+        jitter_ns.push(err_ns.unsigned_abs());
+    }
+    let end_ns = pacer.clock().now_ns();
+    let expected_end = start_ns.saturating_add((ticks as u64).saturating_mul(period_ns));
+    let cumulative_drift_us = round2(end_ns.abs_diff(expected_end) as f64 / 1000.0);
+    HiResTimerBenchmark {
+        available: true,
+        ticks,
+        period_us,
+        wake_jitter_us: compute_latency_us(&mut jitter_ns),
+        cumulative_drift_us,
+    }
 }
 
 /// Runs deterministic offline benchmarks for all 3 active codecs (`LDAC 990`,
@@ -488,7 +621,7 @@ fn encode_one_call(
     match encoder.pcm_format() {
         PcmFormat::I32 => {
             pcm_i32.clear();
-            append_i32(raw_f32, SampleType::F32, 2, 2, pcm_i32);
+            append_i32_dithered(raw_f32, SampleType::F32, 2, 2, dither, pcm_i32);
             encoder.encode(Pcm::I32(pcm_i32), out).map_err(|e| format!("encode I32: {e}"))
         }
         PcmFormat::I16 => {
@@ -884,5 +1017,18 @@ mod tests {
         let serialized = serde_json::to_string(&summary).unwrap();
         assert!(!serialized.contains("Private Headphones"));
         assert!(!serialized.contains("11:22:33:44:55:66"));
+    }
+
+    #[test]
+    fn simd_dsp_and_hires_timer_benchmarks_measure_real_values() {
+        let dsp = run_simd_dsp_benchmark(40);
+        assert_eq!(dsp.samples_per_round, 960);
+        assert!(dsp.f32_to_i24_avx2_us_per_round >= 0.0);
+        assert!(dsp.f32_to_i16_avx2_us_per_round >= 0.0);
+
+        let hr = run_hires_timer_benchmark(8, 2_000);
+        assert!(hr.available);
+        assert_eq!(hr.ticks, 8);
+        assert!(hr.wake_jitter_us.p99 >= hr.wake_jitter_us.p50);
     }
 }

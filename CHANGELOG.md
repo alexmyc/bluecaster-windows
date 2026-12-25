@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.0.0] - 2026-12-26
+
+Major low-level systems engineering & privilege-separation release — introducing sub-millisecond hardware clocking, physical RAM pinning, explicit AVX2 SIMD TPDF audio DSP, EDR baseband slot alignment with closed-loop RF telemetry, a zero-allocation Overlapped WinUSB I/O descriptor ring, true Medium-Integrity privilege separation (`BlueCasterDriverBroker`), and a full-stack Mock-HCI drift & chaos integration suite — while preserving **19/24** zero-`unsafe` crates (**16** `#![forbid(unsafe_code)]`) and **100%** backwards compatibility with existing user configs and failover guarantees.
+
+### Sub-Millisecond Clocking, Memory Pinning & AVX2 SIMD TPDF Audio DSP
+- **QPC + High-Resolution Waitable Timer Pacer (`win_sys::hires_timer`):** Added `QpcClock`, `HighResTimer` (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + `< 50 µs` `spin_loop` tail), and exact `u128` rational `PhaseLockedPacer<C>` — measuring **`123.2 µs` p50** wake jitter on live Windows 10 ticks (`0 ns` rational rounding error / `< 0.1 ms` drift across 1 full virtual hour).
+- **Physical RAM Locking & Cache-Line Isolation (`win_sys::mem_lock`, `pipeline`, `bt-host`):** Added `LockedRegion` / `PinnedSlab` (`VirtualLock` / `VirtualUnlock` RAII with graceful quota fallback; `virtual_lock_supported = true`) pinning real-time audio scratchpads and USB I/O slabs, plus `#[repr(align(64))] CachePadded<T>` separating hot capture, encode, and BTstack/HCI atomics across 64-byte cache lines to eliminate false sharing.
+- **Runtime-Dispatched AVX2 SIMD TPDF Dithering (`win_sys::simd_dsp`, `pipeline::convert`):** Added 8-lane SplitMix64-seeded `xorshift32` AVX2 kernels (with portable scalar fallback) for both `f32 -> i24` MSB-aligned `i32` (`-141 dBFS` floor, **`0.270 µs`/10 ms round**, **`9.43×` speedup** over scalar) and `f32 -> i16` (`-93 dBFS` flat floor, **`0.289 µs`/10 ms round**, **`6.96×` speedup** over scalar). Zero heap allocations verified by counting-allocator tests (`a2dp_no_alloc.rs`), lowering `SBC-XQ` encode+convert latency to **`2.1 µs` p50 (`0.078%` CPU)** and `AAC VBR 5` to **`180.5 µs` p50 (`0.851%` CPU)**.
+
+### Bluetooth Baseband EDR Slot Alignment & Closed-Loop RF Telemetry
+- **Strict `2-DH5` / `3-DH5` Baseband Alignment (`pipeline::packetizer`):** Added `EdrSlotMode` (`TwoDh5` `679 B` ACL / `663 B` media; `ThreeDh5` `1021 B` ACL / `1005 B` media), `edr_aligned_mtu`, and `Packetizer::new_edr_aligned`, eliminating split-slot overflow across `LDAC 990` (`677 B` ACL) and `SBC-XQ` (`569 B` ACL).
+- **Closed-Loop ACL RTT & Live Tray Telemetry (`bt-host::stats`, `bt-host::app`, `tray_flyout.rs`):** Added per-handle `HCI_Number_Of_Completed_Packets` RTT tracking (`acl_rtt_ewma_us`, `acl_rtt_peak_us`), lock-free RSSI and Link Quality gauges (`rf_telemetry_snapshot()`), dynamic congestion coalescing (`set_congestion_coalesce()`), and a live `RF Link: RTT ... · ACL ... · RSSI ... · LQ ...` status line in the Windows system tray flyout while streaming.
+
+### Pre-Allocated Overlapped WinUSB I/O Descriptor Ring
+- **Zero-Alloc Bulk OUT Ring (`win_sys::winusb_ring`, `hci-transport::usb`):** Replaced heap-allocated channel buffers on the USB ACL/ISO TX path with a lock-free `rtrb` SPSC byte ring feeding `OverlappedBulkTxRing` — 8 pre-allocated, `VirtualLock`-pinned `OVERLAPPED` slabs invoking `WinUsb_WritePipe` / `WinUsb_GetOverlappedResult` / `WinUsb_AbortPipe` / `WinUsb_ResetPipe` with low-bit `hEvent | 1` (bypassing `nusb`'s IOCP cleanly while keeping `hci-transport` `#![forbid(unsafe_code)]`).
+
+### True Medium-Integrity Privilege Separation (`BlueCasterDriverBroker`)
+- **Minimal `LocalSystem` SCM Driver Broker (`win_sys::driver_broker`, `bluecaster-driver.exe broker-service`):** Isolates SetupAPI `DiInstallDevice` and `BTHPORT\Parameters\Keys` reads inside a minimal SCM service containing zero audio codecs, zero BTstack code, and zero network stack. Exposes a strict 4-verb `#[serde(deny_unknown_fields)]` RPC allowlist (`AssignWinUsb`, `RestoreNative`, `RecoverDirtyJournal`, `ExportKeysToCallerPipe`) over an SDDL-protected local-only named pipe (`\\.\pipe\BlueCaster-DriverBroker-v1`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`) with bidirectional authentication (`GetNamedPipeClientProcessId` + token integrity/session verification on server; `GetSecurityInfo` `SYSTEM`/`Administrators` pipe-owner check on client; danger-flag clamping for Medium-Integrity callers).
+- **Unprivileged Medium-Integrity `bluecaster-core.exe` (`core::driver`, `Install-AutoStart.ps1`):** `Install-AutoStart.ps1` now installs and starts `BlueCasterDriverBroker` and registers `Bluetooth Hi-Fi Auto-Start` at **`RunLevel Limited` (Medium Integrity / Standard User)**, routing the 4 privileged verbs cleanly over the broker pipe with automatic UAC fallback for local dev runs.
+
+### Full-Stack Mock-HCI E2E Verification & Benchmarks
+- **Deterministic Mock-HCI Drift & Chaos Suite (`pipeline/tests/e2e_mock_hci.rs`):** Added end-to-end tests proving 30,000+ bit-exact AVDTP frames (`LDAC 990` `2-DH5`/`3-DH5` + `SBC-XQ` `2-DH5`, zero drops/gaps), 1-hour virtual-clock drift `< 0.1 ms`, AX200 4-slot ACL credit stall congestion + recovery, and simulated USB surprise removal (`ERROR_DEVICE_NOT_CONNECTED = 1167`) + 4-state `DriverJournal` rollback.
+- **Extended `--benchmark-json` (`schema_version = 2`):** Now benchmarks AVX2 vs. scalar TPDF DSP throughput, live Windows `HighResTimer` wake jitter percentiles, `VirtualLock` availability, and all three active codecs (`2,424` workspace tests passing, `0` warnings, PE `GUARD_CF` + `DYNAMIC_BASE` + `NX_COMPAT` verified).
+
+---
+
 ## [1.0.0] - 2026-12-20
 
 First production release of **BlueCaster for Windows (Bluetooth Hi-Fi)** — a hardened, user-mode Windows Bluetooth Classic A2DP audio stack in Rust and C/C++ FFI running over Microsoft's inbox signed `winusb.inf` driver without disabling Secure Boot or requiring an external USB dongle.

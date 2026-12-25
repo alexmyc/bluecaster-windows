@@ -1,35 +1,46 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Installs or uninstalls ACL-hardened AtStartup SYSTEM crash recovery AND
-    protected-path Windows logon auto-start for BlueCaster (Bluetooth Hi-Fi).
+    Installs or uninstalls BlueCaster (Bluetooth Hi-Fi) v2.0.0 with true
+    Medium-Integrity privilege separation:
+      - ACL-hardened %ProgramFiles%\BlueCaster\ binaries
+      - AtStartup SYSTEM Boot Recovery task
+      - Minimal LocalSystem BlueCasterDriverBroker SCM service (4-verb IPC)
+      - Unprivileged Medium-Integrity (RunLevel Limited) logon tray task
 .DESCRIPTION
     Enforces a strict atomic installation order so logon auto-start is NEVER
-    registered unless crash recovery is installed, ACL-locked, and verified,
-    and ensures NO elevated or SYSTEM scheduled task executes from a
-    user-writable build directory:
+    registered unless crash recovery and the privileged broker are installed,
+    ACL-locked, and verified, and ensures NO privileged service or task runs
+    from a user-writable build directory:
       1. Deploys BOTH bluecaster-driver.exe and bluecaster-core.exe into
          %ProgramFiles%\BlueCaster\ with icacls inheritance stripped (write:
          SYSTEM + Administrators; Users: RX) and prints their SHA-256 hashes.
-      2. Creates %ProgramData%\BlueCaster\ for the WAL recovery journal and
-         boot-recovery.log with icacls inheritance stripped (write: SYSTEM +
-         Administrators; Users: R).
+      2. Creates %ProgramData%\BlueCaster\ for the WAL recovery journal,
+         boot-recovery.log, and driver-broker.log with icacls inheritance
+         stripped (write: SYSTEM + Administrators; Users: R).
       3. Registers and verifies "Bluetooth Hi-Fi Boot Recovery" (AtStartup,
          NT AUTHORITY\SYSTEM, RunLevel Highest) before user logon so any crash,
          force-kill, or power loss restores native BTHUSB automatically.
-      4. Only after Boot Recovery verification succeeds, removes legacy HKCU
-         Run startup entries (logging each removed entry) and registers
-         interactive "Bluetooth Hi-Fi Auto-Start" (AtLogOn, RunLevel Highest)
-         executing %ProgramFiles%\BlueCaster\bluecaster-core.exe with explicit
+      4. Registers and starts the minimal "BlueCasterDriverBroker" SCM service
+         (NT AUTHORITY\LocalSystem, Auto-Start) executing
+         %ProgramFiles%\BlueCaster\bluecaster-driver.exe broker-service.
+         Exposes a strict 4-verb allowlist over an SDDL-protected local named
+         pipe with zero audio codecs, zero BTstack code, and zero network stack.
+      5. Only after Boot Recovery and Driver Broker verification succeed,
+         removes legacy HKCU Run startup entries (logging each removed entry)
+         and registers interactive "Bluetooth Hi-Fi Auto-Start" (AtLogOn,
+         RunLevel Limited / Medium Integrity) executing
+         %ProgramFiles%\BlueCaster\bluecaster-core.exe with explicit
          --workspace "<workspace>" so local config\ and data\ resolve cleanly.
 .PARAMETER Uninstall
     Verifies/recovers any dirty WAL journal via restore-dirty first (aborting
-    if recovery fails), then removes both Scheduled Tasks and protected binaries.
+    if recovery fails), then stops and removes BlueCasterDriverBroker, both
+    Scheduled Tasks, and protected binaries.
 .PARAMETER Status
-    Displays registration state, principal, trigger, executable paths, and
-    directory/binary ACL verification for both tasks without modifying anything.
+    Displays registration state, principal, trigger, executable paths, service
+    status, and directory/binary ACL verification without modifying anything.
 .PARAMETER StartNow
-    After installing, immediately starts the user tray task in the background.
+    After installing, immediately starts the Medium-Integrity tray task.
 .EXAMPLE
     .\Install-AutoStart.ps1
     .\Install-AutoStart.ps1 -StartNow
@@ -47,6 +58,9 @@ $ErrorActionPreference = "Stop"
 
 $TaskName           = "Bluetooth Hi-Fi Auto-Start"
 $BootRecoveryTask   = "Bluetooth Hi-Fi Boot Recovery"
+$BrokerServiceName  = "BlueCasterDriverBroker"
+$BrokerDisplayName  = "BlueCaster Privileged Driver Broker"
+$BrokerDescription  = "Minimal LocalSystem PnP broker allowing Medium-Integrity BlueCaster to switch and restore USB Bluetooth drivers (WinUSB <-> native) via a strict 4-verb allowlist."
 $Workspace          = Split-Path -Parent $PSScriptRoot
 $CoreExe            = Join-Path $Workspace "target\release\bluecaster-core.exe"
 $DriverExe          = Join-Path $Workspace "target\release\bluecaster-driver.exe"
@@ -56,8 +70,10 @@ $ProtectedCoreExe   = Join-Path $ProtectedDir "bluecaster-core.exe"
 $RecoveryDataDir    = Join-Path $env:ProgramData "BlueCaster"
 $JournalPath        = Join-Path $RecoveryDataDir "driver_takeover_journal.json"
 $BootLogPath        = Join-Path $RecoveryDataDir "boot-recovery.log"
+$BrokerLogPath      = Join-Path $RecoveryDataDir "driver-broker.log"
 $CoreArgs           = "--background --ldac-auto --workspace `"$Workspace`""
 $BootArgs           = "restore-dirty --journal `"$JournalPath`" --log `"$BootLogPath`""
+$BrokerBinPath      = "`"$ProtectedDriverExe`" broker-service --log `"$BrokerLogPath`""
 $TargetUser         = $env:USERNAME
 
 function Test-IsAdministrator {
@@ -226,8 +242,24 @@ function Show-TaskDetails {
     Write-Host ("  ExecutionTimeLimit         : {0}" -f $task.Settings.ExecutionTimeLimit)
 }
 
+function Show-BrokerServiceStatus {
+    $svc = Get-Service -Name $BrokerServiceName -ErrorAction SilentlyContinue
+    if (-not $svc) {
+        Write-Host "[INFO] SCM Service '$BrokerServiceName' is NOT currently installed." -ForegroundColor Yellow
+        return
+    }
+    $cim = Get-CimInstance -ClassName Win32_Service -Filter "Name='$BrokerServiceName'" -ErrorAction SilentlyContinue
+    Write-Host "[OK] SCM Service '$BrokerServiceName' is installed:" -ForegroundColor Green
+    Write-Host ("  Status                     : {0}" -f $svc.Status)
+    if ($cim) {
+        Write-Host ("  StartMode / Account        : {0} ({1})" -f $cim.StartMode, $cim.StartName)
+        Write-Host ("  PathName                   : {0}" -f $cim.PathName)
+    }
+}
+
 function Show-TaskStatus {
     Show-TaskDetails -Name $BootRecoveryTask
+    Show-BrokerServiceStatus
     Show-TaskDetails -Name $TaskName
     $check = Test-BootRecoveryIntegrity
     Write-Host ("[{0}] Protected driver ACL ({1}): {2}" -f $(if ($check.BinAcl.Ok) { "OK" } else { "WARN" }), $ProtectedDriverExe, $check.BinAcl.Detail) -ForegroundColor $(if ($check.BinAcl.Ok) { "Green" } else { "Yellow" })
@@ -247,15 +279,15 @@ if ($Status) {
 }
 
 if (-not (Test-IsAdministrator)) {
-    Write-Host "[ERROR] Administrator privileges are required to register/remove RunLevel Highest Scheduled Tasks." -ForegroundColor Red
+    Write-Host "[ERROR] Administrator privileges are required to register/remove the LocalSystem Driver Broker and Scheduled Tasks." -ForegroundColor Red
     Write-Host "        Re-run this script from an Administrator PowerShell window." -ForegroundColor Yellow
     exit 1
 }
 
 if ($Uninstall) {
-    # Fail-safe guard: never remove SYSTEM Boot Recovery while a dirty or
-    # unreadable WAL journal exists and has not been cleanly restored back to
-    # native Windows Bluetooth — even if bluecaster-driver.exe is missing.
+    # Fail-safe guard: never remove SYSTEM Boot Recovery or Driver Broker while
+    # a dirty or unreadable WAL journal exists and has not been cleanly restored
+    # back to native Windows Bluetooth — even if bluecaster-driver.exe is missing.
     if (Test-Path -LiteralPath $JournalPath) {
         Assert-NotReparsePoint -TargetPath $RecoveryDataDir
         Assert-NotReparsePoint -TargetPath $JournalPath
@@ -272,7 +304,7 @@ if ($Uninstall) {
             }
             if ($restoreExit -ne 0) {
                 Write-Host "[ERROR] Dirty WAL driver journal could not be restored (restore-dirty exit code $restoreExit)." -ForegroundColor Red
-                Write-Host "        Aborting -Uninstall and preserving '$BootRecoveryTask', '$ProtectedDriverExe', and '$JournalPath'." -ForegroundColor Yellow
+                Write-Host "        Aborting -Uninstall and preserving '$BootRecoveryTask', '$BrokerServiceName', '$ProtectedDriverExe', and '$JournalPath'." -ForegroundColor Yellow
                 Write-Host "        Run scripts\Restore-BluetoothAdapter.ps1 as Administrator to recover native Bluetooth first." -ForegroundColor Yellow
                 exit $restoreExit
             }
@@ -281,7 +313,7 @@ if ($Uninstall) {
             $jCheck = Test-JournalStateCleanWithoutDriver -Path $JournalPath
             if (-not $jCheck.Clean) {
                 Write-Host "[ERROR] Protected driver binary '$ProtectedDriverExe' is missing and $($jCheck.Reason)." -ForegroundColor Red
-                Write-Host "        Aborting -Uninstall and preserving '$BootRecoveryTask' and '$JournalPath' so native Bluetooth recovery metadata is not lost." -ForegroundColor Yellow
+                Write-Host "        Aborting -Uninstall and preserving '$BootRecoveryTask', '$BrokerServiceName', and '$JournalPath' so native Bluetooth recovery metadata is not lost." -ForegroundColor Yellow
                 Write-Host "        Run scripts\Restore-BluetoothAdapter.ps1 as Administrator to recover native Bluetooth first." -ForegroundColor Yellow
                 exit 1
             }
@@ -298,6 +330,22 @@ if ($Uninstall) {
                 Start-Sleep -Milliseconds 200
             }
         }
+    }
+
+    $brokerSvc = Get-Service -Name $BrokerServiceName -ErrorAction SilentlyContinue
+    if ($brokerSvc) {
+        if ($brokerSvc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+            Write-Host "[INFO] Stopping SCM service '$BrokerServiceName'..." -ForegroundColor DarkGray
+            Stop-Service -Name $BrokerServiceName -Force -ErrorAction Stop
+            $brokerSvc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, (New-TimeSpan -Seconds 15))
+        }
+        & sc.exe delete $BrokerServiceName | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to delete SCM service '$BrokerServiceName' (sc.exe exit code $LASTEXITCODE)."
+        }
+        Write-Host "[OK] Removed SCM service '$BrokerServiceName'." -ForegroundColor Green
+    } else {
+        Write-Host "[INFO] SCM service '$BrokerServiceName' is not installed." -ForegroundColor DarkGray
     }
 
     foreach ($name in @($TaskName, $BootRecoveryTask)) {
@@ -336,14 +384,21 @@ Assert-NotReparsePoint -TargetPath $ProtectedCoreExe
 Assert-NotReparsePoint -TargetPath $RecoveryDataDir
 Assert-NotReparsePoint -TargetPath $JournalPath
 Assert-NotReparsePoint -TargetPath $BootLogPath
+Assert-NotReparsePoint -TargetPath $BrokerLogPath
 
-# Stop any running tray process gracefully so protected binaries can be updated cleanly
+# Stop running tray process and broker service gracefully so protected binaries can be updated cleanly
 if (Get-Process -Name "bluecaster-core" -ErrorAction SilentlyContinue) {
     Write-Host "[INFO] Stopping running bluecaster-core cleanly via --quit before updating protected binaries..." -ForegroundColor DarkGray
     Start-Process -FilePath $CoreExe -ArgumentList "--quit" -Wait -NoNewWindow -ErrorAction SilentlyContinue
     for ($i = 0; $i -lt 25 -and (Get-Process -Name "bluecaster-core" -ErrorAction SilentlyContinue); $i++) {
         Start-Sleep -Milliseconds 200
     }
+}
+$existingBroker = Get-Service -Name $BrokerServiceName -ErrorAction SilentlyContinue
+if ($existingBroker -and $existingBroker.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+    Write-Host "[INFO] Stopping running '$BrokerServiceName' service before updating binary..." -ForegroundColor DarkGray
+    Stop-Service -Name $BrokerServiceName -Force -ErrorAction Stop
+    $existingBroker.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, (New-TimeSpan -Seconds 15))
 }
 
 New-Item -ItemType Directory -Force -Path $ProtectedDir | Out-Null
@@ -408,17 +463,36 @@ $null = Register-ScheduledTask `
     -Settings $bootSettings `
     -Force
 
-# Mandatory post-install verification: abort BEFORE registering interactive Auto-Start if anything is wrong.
+# Mandatory post-install verification: abort BEFORE registering broker or interactive Auto-Start if anything is wrong.
 $null = Test-BootRecoveryIntegrity -ThrowOnFailure
 Write-Host "[OK] Verified ACL-hardened SYSTEM Boot Recovery task, protected binaries, and %ProgramData%\BlueCaster\ ACLs." -ForegroundColor Green
 
-# === PHASE 4 (ONLY AFTER BOOT RECOVERY VERIFIED): Register Protected-Path Interactive Auto-Start ===
+# === PHASE 4 (ATOMIC ORDER): Install & Start Minimal LocalSystem Driver Broker ===
+if ($existingBroker) {
+    & sc.exe config $BrokerServiceName binPath= $BrokerBinPath start= auto DisplayName= $BrokerDisplayName obj= LocalSystem | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to update SCM service '$BrokerServiceName' (sc.exe exit code $LASTEXITCODE)."
+    }
+} else {
+    & sc.exe create $BrokerServiceName binPath= $BrokerBinPath start= auto DisplayName= $BrokerDisplayName obj= LocalSystem | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to create SCM service '$BrokerServiceName' (sc.exe exit code $LASTEXITCODE)."
+    }
+}
+& sc.exe description $BrokerServiceName $BrokerDescription | Out-Null
+& sc.exe failure $BrokerServiceName reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null
+Start-Service -Name $BrokerServiceName -ErrorAction Stop
+$brokerRef = Get-Service -Name $BrokerServiceName -ErrorAction Stop
+$brokerRef.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, (New-TimeSpan -Seconds 15))
+Write-Host "[OK] Started minimal LocalSystem SCM service '$BrokerServiceName' (strict 4-verb IPC allowlist)." -ForegroundColor Green
+
+# === PHASE 5 (ONLY AFTER RECOVERY + BROKER VERIFIED): Register Medium-Integrity Auto-Start ===
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 foreach ($legacyName in @("BlueCaster", "A2DPWB")) {
     $legacyVal = Get-ItemProperty -Path $runKey -Name $legacyName -ErrorAction SilentlyContinue
     if ($legacyVal) {
         Remove-ItemProperty -Path $runKey -Name $legacyName -ErrorAction Stop
-        Write-Host "[INFO] Removed legacy HKCU\Software\Microsoft\Windows\CurrentVersion\Run startup entry '$legacyName' (replaced by protected-path Scheduled Task)." -ForegroundColor Cyan
+        Write-Host "[INFO] Removed legacy HKCU\Software\Microsoft\Windows\CurrentVersion\Run startup entry '$legacyName' (replaced by protected-path Medium-Integrity Scheduled Task)." -ForegroundColor Cyan
     }
 }
 
@@ -429,10 +503,13 @@ $action = New-ScheduledTaskAction `
 
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $TargetUser
 
+# TRUE MEDIUM-INTEGRITY PRIVILEGE SEPARATION:
+# bluecaster-core.exe runs unprivileged (RunLevel Limited / Standard User).
+# All privileged SetupAPI / BTHPORT operations are brokered via BlueCasterDriverBroker.
 $principal = New-ScheduledTaskPrincipal `
     -UserId $TargetUser `
     -LogonType Interactive `
-    -RunLevel Highest
+    -RunLevel Limited
 
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
@@ -445,7 +522,7 @@ $settings.DisallowStartIfOnBatteries = $false
 $settings.StopIfGoingOnBatteries     = $false
 $settings.ExecutionTimeLimit         = "PT0S"
 
-$description = "Starts BlueCaster (Bluetooth Hi-Fi) silently from ACL-protected %ProgramFiles%\BlueCaster\ in the Windows System Tray at logon with event-driven LDAC/AAC/SBC-XQ auto-switch and native Bluetooth safety watchdog."
+$description = "Starts BlueCaster (Bluetooth Hi-Fi) silently at Medium Integrity (Standard User) from ACL-protected %ProgramFiles%\BlueCaster\ in the Windows System Tray at logon, delegating PnP driver switching to BlueCasterDriverBroker."
 
 $null = Register-ScheduledTask `
     -TaskName $TaskName `
@@ -464,6 +541,6 @@ if ($StartNow) {
         Write-Host "[INFO] Bluetooth Hi-Fi is already running (PID $($running.Id -join ', ')); skipping immediate task launch." -ForegroundColor Yellow
     } else {
         Start-ScheduledTask -TaskName $TaskName
-        Write-Host "[OK] Started '$TaskName' immediately from '$ProtectedCoreExe' — check the bottom-right Windows System Tray." -ForegroundColor Cyan
+        Write-Host "[OK] Started '$TaskName' at Medium Integrity from '$ProtectedCoreExe' — check the bottom-right Windows System Tray." -ForegroundColor Cyan
     }
 }

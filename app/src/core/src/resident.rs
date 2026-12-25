@@ -663,6 +663,27 @@ fn build_flyout_model(
         || switching
         || status_note.is_some_and(|n| n.to_ascii_lowercase().contains("winusb"));
 
+    let rf_telemetry_line = if view.streaming {
+        let mut parts = Vec::with_capacity(4);
+        if view.rf_acl_rtt_us > 0 {
+            if view.rf_acl_rtt_us >= 1000 {
+                parts.push(format!("RTT {:.1} ms", f64::from(view.rf_acl_rtt_us) / 1000.0));
+            } else {
+                parts.push(format!("RTT {} µs", view.rf_acl_rtt_us));
+            }
+        }
+        parts.push(format!("ACL {}", view.rf_acl_backlog));
+        if let Some(rssi) = view.rf_rssi {
+            parts.push(format!("RSSI {rssi} dB"));
+        }
+        if let Some(lq) = view.rf_link_quality {
+            parts.push(format!("LQ {lq}"));
+        }
+        Some(format!("RF Link: {}", parts.join(" · ")))
+    } else {
+        None
+    };
+
     FlyoutModel {
         streaming: view.streaming,
         switching: switching || connecting,
@@ -670,6 +691,7 @@ fn build_flyout_model(
         subtitle,
         hid_line,
         hid_connected,
+        rf_telemetry_line,
         auto_paused_banner: view.streaming && auto_paused_banner,
         selected_codec: selected_codec_for_ui(view, cfg),
         devices,

@@ -27,43 +27,28 @@ fn f32_to_i16(s: f32) -> i16 {
     (s.clamp(-1.0, 1.0) * 32767.0) as i16
 }
 
-/// Zero-coloration 16-bit TPDF (Triangular Probability Density Function) dither
-/// state for quantizing 32-bit float / 24-bit PCM down to 16-bit PCM (AAC / SBC),
-/// matching Apple CoreAudio's transparent float-to-16-bit quantization.
+/// Zero-coloration TPDF (Triangular Probability Density Function) dither
+/// state backed by runtime-dispatched AVX2 SIMD 8-lane PRNG (with scalar
+/// fallback) for quantizing 32-bit float / 24-bit PCM down to 16-bit PCM
+/// (AAC / SBC-XQ) and 24-bit MSB `i32` PCM (LDAC 990).
 ///
 /// Replaces signal-correlated truncation harmonic distortion and zero-crossing
-/// deadzone with an inaudible ~-93 dBFS spectrally flat white noise floor
-/// (±1 LSB triangular PDF, zero DC bias, zero EQ/coloration, zero allocations).
-#[derive(Debug, Clone)]
+/// deadzone with an inaudible spectrally flat noise floor (~`-93 dBFS` at 16-bit,
+/// ~`-141 dBFS` at 24-bit, zero DC bias, zero EQ/coloration, zero allocations).
+#[derive(Debug, Clone, Default)]
 pub struct TpdfDither {
-    state: u64,
-}
-
-impl Default for TpdfDither {
-    fn default() -> Self {
-        Self::new(0x9E37_79B9_7F4A_7C15)
-    }
+    state: win_sys::simd_dsp::SimdTpdfState,
 }
 
 impl TpdfDither {
     pub fn new(seed: u64) -> Self {
-        Self { state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed } }
+        Self { state: win_sys::simd_dsp::SimdTpdfState::new(seed) }
     }
 
-    /// Generates one zero-mean triangular-PDF random offset in `[-1.0, +1.0)` LSB
-    /// by taking the difference of two independent 16-bit uniform variates from
-    /// a single `xorshift64*` step (~2 cycles on Zen 3).
+    /// Generates one zero-mean triangular-PDF random offset in `[-1.0, +1.0)` LSB.
     #[inline]
     fn next_tpdf(&mut self) -> f32 {
-        let mut x = self.state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.state = x;
-        let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        let u1 = ((r >> 48) as i32) as f32;
-        let u2 = (((r >> 32) & 0xFFFF) as i32) as f32;
-        (u1 - u2) * (1.0 / 65536.0)
+        self.state.next_scalar_tpdf()
     }
 
     /// Quantizes one normalized float sample in `[-1.0, 1.0]` to `i16` with
@@ -72,11 +57,14 @@ impl TpdfDither {
     /// and compress to minimal AAC frames.
     #[inline]
     pub fn quantize_f32(&mut self, s: f32) -> i16 {
-        if s == 0.0 {
-            return 0;
-        }
-        let scaled = s.clamp(-1.0, 1.0) * 32767.0 + self.next_tpdf();
-        scaled.round().clamp(-32768.0, 32767.0) as i16
+        win_sys::simd_dsp::quantize_f32_to_i16_scalar(s, &mut self.state)
+    }
+
+    /// Quantizes one normalized float sample in `[-1.0, 1.0]` to 24-bit MSB-aligned
+    /// `i32` (LDAC `S32`) with ±1 LSB (24-bit) TPDF dither (exact `0.0 -> 0`).
+    #[inline]
+    pub fn quantize_f32_to_i24_msb(&mut self, s: f32) -> i32 {
+        win_sys::simd_dsp::quantize_f32_to_i24_msb_scalar(s, &mut self.state)
     }
 
     /// Quantizes one 32-bit MSB-aligned (24-bit) signed integer sample to `i16`
@@ -88,6 +76,12 @@ impl TpdfDither {
         }
         let scaled = (f64::from(s) / 65536.0) as f32 + self.next_tpdf();
         scaled.round().clamp(-32768.0, 32767.0) as i16
+    }
+
+    /// True when the active CPU dispatches the explicit AVX2 SIMD TPDF kernels.
+    #[inline]
+    pub fn avx2_active() -> bool {
+        win_sys::simd_dsp::avx2_available()
     }
 }
 
@@ -173,8 +167,9 @@ pub fn to_f32(raw: &[u8], t: SampleType, in_ch: usize, out_ch: usize, out: &mut 
 }
 
 /// Appends `raw` (interleaved, `in_ch` channels of `t`) to `out` as 16-bit
-/// with `out_ch` channels, applying 16-bit TPDF dithering when down-quantizing
-/// `F32` or `I32` input (`I16` input passes through bit-exact untouched).
+/// with `out_ch` channels, applying runtime-dispatched AVX2 16-bit TPDF
+/// dithering when down-quantizing `F32` or `I32` input (`I16` input passes
+/// through bit-exact untouched). `out` must have sufficient capacity (zero alloc).
 pub fn append_i16_dithered(
     raw: &[u8],
     t: SampleType,
@@ -183,12 +178,19 @@ pub fn append_i16_dithered(
     dither: &mut TpdfDither,
     out: &mut Vec<i16>,
 ) {
-    // Fast stereo hot path for Chrome WASAPI float32 -> 16-bit TPDF-dithered PCM (AAC/SBC)
+    // Explicit AVX2 SIMD stereo hot path (8 samples/vector, zero heap allocations)
     if t == SampleType::F32 && in_ch == 2 && out_ch == 2 {
         let samples = (raw.len() / 8) * 2;
-        for &b in raw[..samples * 4].as_chunks::<4>().0 {
-            out.push(dither.quantize_f32(f32::from_le_bytes(b)));
+        if samples == 0 {
+            return;
         }
+        let base = out.len();
+        out.resize(base + samples, 0);
+        win_sys::simd_dsp::convert_f32_le_bytes_to_i16_tpdf(
+            &raw[..samples * 4],
+            &mut out[base..base + samples],
+            &mut dither.state,
+        );
         return;
     }
     let frames = raw.len() / (in_ch * t.bytes());
@@ -206,9 +208,63 @@ pub fn append_i16_dithered(
     }
 }
 
-/// Float samples appended as 16-bit with ±1 LSB TPDF dithering
+/// Appends `raw` as 24-bit MSB-aligned `i32` (LDAC `S32`) with runtime-dispatched
+/// AVX2 24-bit TPDF dithering on `F32` input (`I32` passes through bit-exact).
+pub fn append_i32_dithered(
+    raw: &[u8],
+    t: SampleType,
+    in_ch: usize,
+    out_ch: usize,
+    dither: &mut TpdfDither,
+    out: &mut Vec<i32>,
+) {
+    if t == SampleType::F32 && in_ch == 2 && out_ch == 2 {
+        let samples = (raw.len() / 8) * 2;
+        if samples == 0 {
+            return;
+        }
+        let base = out.len();
+        out.resize(base + samples, 0);
+        win_sys::simd_dsp::convert_f32_le_bytes_to_i24_msb_tpdf(
+            &raw[..samples * 4],
+            &mut out[base..base + samples],
+            &mut dither.state,
+        );
+        return;
+    }
+    let frames = raw.len() / (in_ch * t.bytes());
+    let use_ch = out_ch.min(in_ch);
+    for f in 0..frames {
+        for c in 0..out_ch {
+            let i = f * in_ch + c.min(use_ch - 1);
+            let s = sample(raw, i, t);
+            out.push(match t {
+                SampleType::F32 => dither.quantize_f32_to_i24_msb(f32::from_le_bytes(s)),
+                SampleType::I16 => i16::from_le_bytes([s[0], s[1]]) as i32 * 65536,
+                SampleType::I32 => i32::from_le_bytes(s),
+            });
+        }
+    }
+}
+
+/// Float samples appended as 16-bit with runtime-dispatched AVX2 ±1 LSB TPDF dithering
 pub fn append_f32_as_i16_dithered(src: &[f32], dither: &mut TpdfDither, out: &mut Vec<i16>) {
-    out.extend(src.iter().map(|&s| dither.quantize_f32(s)));
+    if src.is_empty() {
+        return;
+    }
+    let base = out.len();
+    out.resize(base + src.len(), 0);
+    win_sys::simd_dsp::convert_f32_to_i16_tpdf(src, &mut out[base..base + src.len()], &mut dither.state);
+}
+
+/// Float samples appended as 24-bit MSB `i32` with runtime-dispatched AVX2 ±1 LSB TPDF dithering
+pub fn append_f32_as_i32_dithered(src: &[f32], dither: &mut TpdfDither, out: &mut Vec<i32>) {
+    if src.is_empty() {
+        return;
+    }
+    let base = out.len();
+    out.resize(base + src.len(), 0);
+    win_sys::simd_dsp::convert_f32_to_i24_msb_tpdf(src, &mut out[base..base + src.len()], &mut dither.state);
 }
 
 /// Float samples appended as 16-bit, as float input is (clamped, truncated)

@@ -3,8 +3,25 @@
 //! works with deltas, so nothing is ever reset).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
+
+/// 64-byte cache-line padding wrapper (`#[repr(align(64))]`) eliminating false
+/// sharing between WASAPI capture, encode, and BTstack/HCI threads.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub struct CachePadded<T>(pub T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Sentinel stored in [`LinkStats::rssi_atomic`] when RSSI has not been read yet.
+pub const RSSI_UNKNOWN: i32 = i32::MIN;
 
 /// Capacity of the media send queue, in packets (as v1)
 pub const MEDIA_QUEUE_PACKETS: usize = 64;
@@ -34,11 +51,12 @@ pub fn media_flush_ms() -> u16 {
     })
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LinkStats {
+    // ---- Cache-line group 1: BTstack / HCI TX consumer thread writes ----
     /// Media packets handed to L2CAP and their L2CAP payload bytes (RTP
     /// header, media payload header and codec data)
-    pub packets_sent: AtomicU64,
+    pub packets_sent: CachePadded<AtomicU64>,
     pub bytes_sent: AtomicU64,
     /// Packets lost before the radio: waited too long in the send queue or
     /// found it full / L2CAP refused
@@ -48,9 +66,10 @@ pub struct LinkStats {
     /// thread, about once a second)
     pub controller_flushes: AtomicU64,
     pub send_errors: AtomicU64,
+    // ---- Cache-line group 2: WASAPI capture producer thread writes ----
     /// PCM frames captured from Windows (real audio, not silence fill), and
     /// those dropped because the encoder fell behind
-    pub capture_frames: AtomicU64,
+    pub capture_frames: CachePadded<AtomicU64>,
     pub capture_dropped_frames: AtomicU64,
     /// Gaps Windows reported in the captured audio (its own glitches, not
     /// ours), and the frames lost in them where the capture could tell
@@ -58,11 +77,12 @@ pub struct LinkStats {
     pub capture_lost_frames: AtomicU64,
     /// Silence frames inserted while nothing played
     pub silence_frames: AtomicU64,
+    // ---- Cache-line group 3: Encode thread writes ----
     /// Monotonic counter of captured PCM frames whose audio round contained
     /// actual non-silent energy (> -66 dBFS). Used to detect external playback
     /// resumption even for non-SMTC players (e.g. WASAPI Exclusive Mode) without
     /// false triggers from zero-padded silent buffers.
-    pub audible_frames: AtomicU64,
+    pub audible_frames: CachePadded<AtomicU64>,
     /// Instantaneous send queue fill (packets)
     pub queue_depth: AtomicU32,
     /// How long the oldest packet in the send queue has waited (ms)
@@ -97,10 +117,22 @@ pub struct LinkStats {
     /// What the encoder runs at now, as the encode thread last saw it under
     /// ABR ([`LiveCodec::pack`]; 0 without ABR or an encode thread)
     pub live_codec: AtomicU64,
+    // ---- Cache-line group 4: Closed-loop HCI ACL flow-control & RF link telemetry ----
     /// ACL packets of the A2DP link the controller holds: handed to it and
     /// not yet reported sent by Number Of Completed Packets. Audio waits
     /// there after the send queue, unseen by queue_ms (BTstack thread).
-    pub controller_backlog: AtomicU32,
+    pub controller_backlog: CachePadded<AtomicU32>,
+    /// Last measured per-ACL round-trip completion latency from host submission
+    /// to `HCI_Number_Of_Completed_Packets` (µs; 0 = none measured yet).
+    pub acl_rtt_us: AtomicU32,
+    /// Exponentially weighted moving average of ACL completion RTT (µs; alpha = 1/8).
+    pub acl_rtt_ewma_us: AtomicU32,
+    /// Peak ACL completion RTT (µs) since last `take()`.
+    pub acl_rtt_peak_us: MaxGauge,
+    /// Lock-free snapshot of last `HCI_Read_RSSI` reading (`RSSI_UNKNOWN` if unavailable).
+    pub rssi_atomic: AtomicI32,
+    /// Lock-free snapshot of last `HCI_Get_Link_Quality` reading (0 = unknown, 1..=256 = lq + 1).
+    pub link_quality_atomic: AtomicU32,
     /// The link carries less than it did before a voice link: the encoder
     /// lowers its bit rate while set (crate::esco_watch, #86; BTstack
     /// thread writes, the encode thread reads)
@@ -109,7 +141,7 @@ pub struct LinkStats {
     /// report (mouse movement, click, scroll, or keypress) so the encode thread
     /// can preemptively cap LDAC 990 -> 660 kbps on 2-DH5 sinks within <10 ms
     /// before Intel AX200's 4 ACL buffers saturate.
-    pub hid_activity_events: AtomicU64,
+    pub hid_activity_events: CachePadded<AtomicU64>,
     /// Set by core while streaming LDAC with ABR to a 2-DH5-capped sink
     /// (`edr_3m == false`, e.g. Technics EAH-AZ80) alongside BLE HID coexistence.
     pub coex_2dh5_hid: AtomicBool,
@@ -135,6 +167,59 @@ pub struct LinkStats {
     pub voice_rx_packets: AtomicU64,
     pub voice_rx_bad: AtomicU64,
     pub voice_rx_concealed: AtomicU64,
+}
+
+impl Default for LinkStats {
+    fn default() -> Self {
+        Self {
+            packets_sent: CachePadded(AtomicU64::new(0)),
+            bytes_sent: AtomicU64::new(0),
+            queue_drops: AtomicU64::new(0),
+            controller_flushes: AtomicU64::new(0),
+            send_errors: AtomicU64::new(0),
+            capture_frames: CachePadded(AtomicU64::new(0)),
+            capture_dropped_frames: AtomicU64::new(0),
+            capture_discontinuities: AtomicU64::new(0),
+            capture_lost_frames: AtomicU64::new(0),
+            silence_frames: AtomicU64::new(0),
+            audible_frames: CachePadded(AtomicU64::new(0)),
+            queue_depth: AtomicU32::new(0),
+            queue_wait_ms: AtomicU32::new(0),
+            queue_max_wait_ms: AtomicU32::new(0),
+            queue_max_wait_fixed: AtomicBool::new(false),
+            held_ms: AtomicU32::new(0),
+            sink_delay: AtomicU32::new(0),
+            start_packets: AtomicU64::new(0),
+            start_bytes: AtomicU64::new(0),
+            start_dropped: AtomicU64::new(0),
+            start_capture_frames: AtomicU64::new(0),
+            start_capture_dropped: AtomicU64::new(0),
+            start_capture_discontinuities: AtomicU64::new(0),
+            start_capture_lost: AtomicU64::new(0),
+            stream_starts: AtomicU32::new(0),
+            radio: Mutex::new(LinkRadio::default()),
+            timing: StreamTiming::default(),
+            live_codec: AtomicU64::new(0),
+            controller_backlog: CachePadded(AtomicU32::new(0)),
+            acl_rtt_us: AtomicU32::new(0),
+            acl_rtt_ewma_us: AtomicU32::new(0),
+            acl_rtt_peak_us: MaxGauge::default(),
+            rssi_atomic: AtomicI32::new(RSSI_UNKNOWN),
+            link_quality_atomic: AtomicU32::new(0),
+            slow_link: AtomicBool::new(false),
+            hid_activity_events: CachePadded(AtomicU64::new(0)),
+            coex_2dh5_hid: AtomicBool::new(false),
+            controller_backlog_peak: MaxGauge::default(),
+            controller_backlog_stream_max: AtomicU32::new(0),
+            acl_packets_sent: AtomicU64::new(0),
+            start_acl_packets: AtomicU64::new(0),
+            link: Mutex::new(LinkDetails::default()),
+            encode: EncodeTiming::default(),
+            voice_rx_packets: AtomicU64::new(0),
+            voice_rx_bad: AtomicU64::new(0),
+            voice_rx_concealed: AtomicU64::new(0),
+        }
+    }
 }
 
 /// The encoder's own time: what one encoder call takes against the audio
@@ -324,7 +409,9 @@ impl LinkStats {
     }
 
     pub(crate) fn with_radio(&self, f: impl FnOnce(&mut LinkRadio)) {
-        f(&mut self.radio.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut r = self.radio.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut r);
+        self.rssi_atomic.store(r.rssi.map_or(RSSI_UNKNOWN, i32::from), Ordering::Relaxed);
     }
 
     pub fn link(&self) -> LinkDetails {
@@ -338,6 +425,7 @@ impl LinkStats {
     }
 
     pub(crate) fn set_link(&self, d: LinkDetails) {
+        self.link_quality_atomic.store(d.link_quality.map_or(0, |q| u32::from(q) + 1), Ordering::Relaxed);
         *self.link.lock().unwrap_or_else(|e| e.into_inner()) = d;
     }
 
@@ -348,6 +436,35 @@ impl LinkStats {
         self.controller_backlog_peak.record(n.into());
         self.timing.controller_backlog_max.record(n.into());
         self.controller_backlog_stream_max.fetch_max(n, Ordering::Relaxed);
+    }
+
+    /// Records a measured ACL round-trip completion latency (µs) from host
+    /// submission to `HCI_Number_Of_Completed_Packets` and updates the
+    /// lock-free EWMA (alpha = 1/8) and peak gauge.
+    pub fn record_acl_rtt_us(&self, rtt_us: u32) {
+        self.acl_rtt_us.store(rtt_us, Ordering::Relaxed);
+        self.acl_rtt_peak_us.record(u64::from(rtt_us));
+        let prev = self.acl_rtt_ewma_us.load(Ordering::Relaxed);
+        let next = if prev == 0 { rtt_us } else { ((u64::from(prev) * 7 + u64::from(rtt_us)) / 8) as u32 };
+        self.acl_rtt_ewma_us.store(next, Ordering::Relaxed);
+    }
+
+    /// Lock-free RF telemetry snapshot (`rtt_us`, `acl_backlog`, `rssi`, `link_quality`)
+    /// readable from the tray UI and encode thread without locking any mutex.
+    pub fn rf_telemetry_snapshot(&self) -> (u32, u32, Option<i8>, Option<u8>) {
+        let rtt = self.acl_rtt_ewma_us.load(Ordering::Relaxed);
+        let backlog = self.controller_backlog.load(Ordering::Relaxed);
+        let rssi_raw = self.rssi_atomic.load(Ordering::Relaxed);
+        let rssi = (rssi_raw != RSSI_UNKNOWN).then_some(rssi_raw as i8);
+        let lq_raw = self.link_quality_atomic.load(Ordering::Relaxed);
+        let lq = (lq_raw > 0).then(|| (lq_raw - 1) as u8);
+        (rtt, backlog, rssi, lq)
+    }
+
+    /// True when closed-loop ACL flow-control RTT or controller buffer watermark
+    /// indicates transient 2.4 GHz RF congestion (triggers dynamic packet coalescing).
+    pub fn rf_congested(&self) -> bool {
+        self.acl_rtt_ewma_us.load(Ordering::Relaxed) >= 25_000 || self.controller_backlog.load(Ordering::Relaxed) >= 3
     }
 }
 
@@ -525,5 +642,40 @@ mod tests {
         assert_eq!(t.totals(), EncodeTotals { busy_ns: 70_000, audio_ns: 4_350_000, calls: 15 });
         assert_eq!(t.peak_ns.take(), 9_000);
         assert_eq!(t.peak_ns.take(), 0);
+    }
+
+    #[test]
+    fn cache_line_isolation_and_closed_loop_rf_telemetry() {
+        assert_eq!(std::mem::align_of::<CachePadded<AtomicU64>>(), 64);
+        assert_eq!(std::mem::align_of::<CachePadded<AtomicU32>>(), 64);
+        let s = LinkStats::default();
+        let p_sent = std::ptr::from_ref(&s.packets_sent) as usize;
+        let p_cap = std::ptr::from_ref(&s.capture_frames) as usize;
+        let p_aud = std::ptr::from_ref(&s.audible_frames) as usize;
+        let p_ctrl = std::ptr::from_ref(&s.controller_backlog) as usize;
+        assert!(p_cap.abs_diff(p_sent) >= 64, "capture and HCI counters must not share a cache line");
+        assert!(p_aud.abs_diff(p_cap) >= 64, "encode and capture counters must not share a cache line");
+        assert!(p_ctrl.abs_diff(p_aud) >= 64, "controller and encode counters must not share a cache line");
+
+        // Closed-loop ACL RTT EWMA, peak gauge, RSSI/LQ lock-free snapshot, and congestion signal
+        assert_eq!(s.rf_telemetry_snapshot(), (0, 0, None, None));
+        assert!(!s.rf_congested());
+
+        s.record_acl_rtt_us(4_000);
+        s.record_acl_rtt_us(8_000);
+        s.with_radio(|r| r.rssi = Some(-3));
+        s.set_link(LinkDetails { link_quality: Some(254), ..Default::default() });
+        let (rtt, backlog, rssi, lq) = s.rf_telemetry_snapshot();
+        assert_eq!(rtt, 4_500);
+        assert_eq!(backlog, 0);
+        assert_eq!(rssi, Some(-3));
+        assert_eq!(lq, Some(254));
+        assert_eq!(s.acl_rtt_peak_us.take(), 8_000);
+
+        // High controller backlog (>= 3) or sustained RTT >= 25 ms triggers congestion coalescing
+        s.record_controller_backlog(3);
+        assert!(s.rf_congested());
+        s.record_controller_backlog(1);
+        assert!(!s.rf_congested());
     }
 }

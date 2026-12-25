@@ -150,6 +150,8 @@ const USAGE: &str = "usage:
   bluecaster-driver windows-keys <radio-address> [--out-pipe <pipe>]
   bluecaster-driver export-windows-keys <radio-address> --data-dir <dir> [--out <file> | --out-pipe <pipe>]
   bluecaster-driver remove-cable <setup> [--hifi] [--out <file> | --out-pipe <pipe>]
+  bluecaster-driver broker-service
+  bluecaster-driver broker-pipe [--pipe <name>]
 every command: [--log <file>] [--verbose]";
 
 #[derive(Debug, PartialEq)]
@@ -216,6 +218,10 @@ enum Command {
     RemoveCable {
         setup: PathBuf,
         hifi: bool,
+    },
+    BrokerService,
+    BrokerPipe {
+        pipe: Option<String>,
     },
 }
 
@@ -357,6 +363,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut journal = None;
     let mut pin = None;
     let mut data_dir = None;
+    let mut pipe = None;
     let mut action = None;
     let mut function = None;
     let mut packages: Vec<String> = Vec::new();
@@ -380,6 +387,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--journal" => journal = Some(PathBuf::from(it.next().ok_or("--journal needs a file")?)),
             "--pin" => pin = Some(PathBuf::from(it.next().ok_or("--pin needs a file")?)),
             "--data-dir" => data_dir = Some(PathBuf::from(it.next().ok_or("--data-dir needs a folder")?)),
+            "--pipe" => pipe = Some(it.next().ok_or("--pipe needs a pipe name")?.clone()),
             "--action" => action = Some(it.next().ok_or("--action needs enable or restart")?.clone()),
             "--function" => function = Some(it.next().ok_or("--function needs an instance ID")?.clone()),
             "--remove-package" => packages.push(it.next().ok_or("--remove-package needs an INF name")?.clone()),
@@ -459,6 +467,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             let setup = positional.next().ok_or("remove-cable needs VB-Audio's setup")?;
             Command::RemoveCable { setup: PathBuf::from(setup), hifi: std::mem::take(&mut hifi) }
         }
+        "broker-service" => Command::BrokerService,
+        "broker-pipe" => Command::BrokerPipe { pipe: pipe.take() },
         other => return Err(format!("unknown command {other}")),
     };
     if let Some(extra) = positional.next() {
@@ -478,6 +488,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     }
     if data_dir.is_some() {
         return Err("--data-dir is for export-windows-keys only".into());
+    }
+    if pipe.is_some() {
+        return Err("--pipe is for broker-pipe only".into());
     }
     if allow_untested || allow_experimental || force_unsupported || skip_recovery_check {
         return Err(
@@ -552,6 +565,151 @@ fn run(command: &Command) -> (u8, Value) {
         Command::WindowsKeys { radio } => windows_keys(radio),
         Command::ExportWindowsKeys { radio, data_dir } => export_windows_keys(radio, data_dir),
         Command::RemoveCable { setup, hifi } => remove_cable(setup, *hifi),
+        Command::BrokerService => run_broker_service(),
+        Command::BrokerPipe { pipe } => run_broker_pipe(pipe.as_deref()),
+    }
+}
+
+/// Dispatches a strictly validated 4-verb [`win_sys::driver_broker::BrokerRequest`]
+/// directly inside the minimal privileged broker process. Zero audio codecs,
+/// zero BTstack code, and zero network stack live in this binary.
+fn dispatch_broker_request(req: win_sys::driver_broker::BrokerRequest) -> win_sys::driver_broker::BrokerResponse {
+    use win_sys::driver_broker::{BrokerRequest, BrokerResponse};
+    let (code, mut result) = match req {
+        BrokerRequest::AssignWinUsb {
+            instance_id,
+            journal_path,
+            pin_path,
+            allow_untested,
+            allow_experimental,
+            force_unsupported,
+            skip_recovery_check,
+        } => {
+            let j = journal_path.map(PathBuf::from);
+            let p = pin_path.map(PathBuf::from);
+            assign(
+                &instance_id,
+                j.as_deref(),
+                p.as_deref(),
+                allow_untested,
+                allow_experimental,
+                force_unsupported,
+                skip_recovery_check,
+            )
+        }
+        BrokerRequest::RestoreNative { instance_id, previous, keys_pipe, journal_path, pin_path, remove_packages } => {
+            let j = journal_path.map(PathBuf::from);
+            let p = pin_path.map(PathBuf::from);
+            restore(
+                &instance_id,
+                previous.as_deref(),
+                None,
+                keys_pipe.as_deref(),
+                j.as_deref(),
+                p.as_deref(),
+                &remove_packages,
+            )
+        }
+        BrokerRequest::RecoverDirtyJournal { journal_path, dry_run } => {
+            let j = journal_path.map(PathBuf::from);
+            restore_dirty(j.as_deref(), dry_run)
+        }
+        BrokerRequest::ExportKeysToCallerPipe { radio_address, out_pipe } => {
+            let Some(radio) = parse_address(&radio_address) else {
+                return BrokerResponse::rejected("invalid radio_address MAC format");
+            };
+            let (code, mut payload) = windows_keys(&radio);
+            payload["exit_code"] = json!(code);
+            let mut bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let write_res = win_sys::secret_pipe::write_pipe(&out_pipe, &bytes);
+            win_sys::secret_pipe::zeroize_bytes(&mut bytes);
+            match write_res {
+                Ok(()) => (
+                    code,
+                    json!({
+                        "ok": code == exit::OK,
+                        "command": "export-keys-to-caller-pipe",
+                        "streamed_via_secret_pipe": true,
+                    }),
+                ),
+                Err(e) => (
+                    exit::FAILED,
+                    error_json("secret_pipe_write", &format!("failed to stream keys to caller pipe: {e}")),
+                ),
+            }
+        }
+    };
+    result["exit_code"] = json!(code);
+    BrokerResponse { exit_code: code, result }
+}
+
+/// Runs `BlueCasterDriverBroker` as a Windows `LocalSystem` SCM service.
+fn run_broker_service() -> (u8, Value) {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use win_sys::driver_broker::{BROKER_PIPE_NAME, BROKER_SERVICE_NAME, BrokerServer};
+    use win_sys::service::{Control, run_dispatcher};
+
+    if !win_sys::elevation::is_elevated() {
+        return (exit::NOT_ELEVATED, error_json("not_elevated", "broker-service must run elevated as LocalSystem"));
+    }
+    let res = run_dispatcher(BROKER_SERVICE_NAME, |ctx| {
+        let server = match BrokerServer::bind(BROKER_PIPE_NAME, true) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!("broker-service: failed to bind {BROKER_PIPE_NAME}: {e}");
+                return 1;
+            }
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let worker = match std::thread::Builder::new().name("driver-broker".into()).spawn(move || {
+            if let Err(e) = server.serve_loop(&stop_worker, |_caller, req| dispatch_broker_request(req)) {
+                tracing::error!("broker-service: serve_loop exited with error: {e}");
+            }
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::error!("broker-service: failed to spawn worker thread: {e}");
+                return 1;
+            }
+        };
+        tracing::info!("broker-service: listening on {BROKER_PIPE_NAME} (4-verb allowlist active)");
+        ctx.running();
+        while let Some(ctrl) = ctx.next_control() {
+            if matches!(ctrl, Control::Stop | Control::Shutdown) {
+                tracing::info!("broker-service: received {ctrl:?}; shutting down cleanly");
+                break;
+            }
+        }
+        ctx.stopping();
+        BrokerServer::signal_stop(BROKER_PIPE_NAME, &stop);
+        let _ = worker.join();
+        0
+    });
+    match res {
+        Ok(()) => (exit::OK, json!({ "ok": true, "command": "broker-service" })),
+        Err(e) => (exit::FAILED, error_json("service_dispatcher", &format!("SCM dispatcher failed: {e}"))),
+    }
+}
+
+/// Supervised foreground broker loop (used for interactive diagnostics or local tests).
+fn run_broker_pipe(pipe_override: Option<&str>) -> (u8, Value) {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use win_sys::driver_broker::{BROKER_PIPE_NAME, BrokerServer};
+
+    let pipe_name = pipe_override.unwrap_or(BROKER_PIPE_NAME);
+    let require_console = pipe_override.is_none();
+    let server = match BrokerServer::bind(pipe_name, require_console) {
+        Ok(s) => s,
+        Err(e) => return (exit::FAILED, error_json("broker_bind", &format!("failed to bind {pipe_name}: {e}"))),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    tracing::info!("broker-pipe: listening on {pipe_name}");
+    match server.serve_loop(&stop, |_caller, req| dispatch_broker_request(req)) {
+        Ok(()) => (exit::OK, json!({ "ok": true, "command": "broker-pipe", "pipe": pipe_name })),
+        Err(e) => (exit::FAILED, error_json("broker_loop", &format!("broker loop failed: {e}"))),
     }
 }
 
@@ -2214,5 +2372,23 @@ mod tests {
         assert_eq!(v["error"]["kind"], "winusb_model_not_found");
         assert_eq!(v["error"]["rollback"], "restored");
         assert_eq!(v["ok"], false);
+    }
+
+    #[test]
+    fn broker_command_lines_and_dispatch_reject_bad_mac() {
+        assert_eq!(args(&["broker-service"]).unwrap().command, Command::BrokerService);
+        assert_eq!(args(&["broker-pipe"]).unwrap().command, Command::BrokerPipe { pipe: None });
+        assert_eq!(
+            args(&["broker-pipe", "--pipe", r"\\.\pipe\BlueCaster-Test"]).unwrap().command,
+            Command::BrokerPipe { pipe: Some(r"\\.\pipe\BlueCaster-Test".into()) }
+        );
+        assert!(args(&["list", "--pipe", r"\\.\pipe\BlueCaster-Test"]).is_err());
+
+        let resp = dispatch_broker_request(win_sys::driver_broker::BrokerRequest::ExportKeysToCallerPipe {
+            radio_address: "not-a-mac".into(),
+            out_pipe: r"\\.\pipe\BluetoothHiFi-Out-1-1".into(),
+        });
+        assert_eq!(resp.exit_code, exit::USAGE);
+        assert_eq!(resp.result["error"]["kind"], "broker_rejected");
     }
 }

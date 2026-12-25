@@ -97,13 +97,14 @@ fn a2dp_ldac_990_hot_loop_does_not_allocate() {
 
     let mut pcm_i32 = Vec::<i32>::with_capacity(480 * 2 + block_samples * 2);
     let mut out_buf = vec![0u8; enc.max_output_bytes()];
+    let mut dither = TpdfDither::default();
     let blocks: Vec<Vec<u8>> = (0..320).map(stereo_f32_block).collect();
     let mut ts: u32 = 0;
 
     let mut run_round = |raw: &[u8]| -> (u64, usize) {
         let mut round_pkts = 0u64;
         let mut round_bytes = 0usize;
-        convert::append_i32(raw, SampleType::F32, 2, 2, &mut pcm_i32);
+        convert::append_i32_dithered(raw, SampleType::F32, 2, 2, &mut dither, &mut pcm_i32);
         let mut off = 0usize;
         let mut send = |pkt: &MediaPacket| {
             round_pkts += 1;

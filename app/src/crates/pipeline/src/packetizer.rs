@@ -16,6 +16,52 @@
 use bt_host::media::{MAX_MEDIA_PACKET_SIZE, MediaPacket, RTP_HEADER_SIZE};
 use codec::CodecKind;
 
+/// L2CAP basic header overhead (4 bytes) before the RTP header inside each ACL frame.
+pub const L2CAP_HEADER_SIZE: usize = 4;
+/// Bluetooth Classic EDR `2-DH5` maximum baseband ACL payload (bytes).
+pub const EDR_2DH5_MAX_ACL: usize = 679;
+/// Bluetooth Classic EDR `3-DH5` maximum baseband ACL payload (bytes).
+pub const EDR_3DH5_MAX_ACL: usize = 1021;
+/// Largest AVDTP media payload (RTP + L2CAP excluded) that fits cleanly inside
+/// a single `2-DH5` slot without spilling into a second baseband packet (`679 - 16 = 663 B`).
+pub const EDR_2DH5_MAX_MEDIA: u16 = (EDR_2DH5_MAX_ACL - L2CAP_HEADER_SIZE - RTP_HEADER_SIZE) as u16;
+/// Largest AVDTP media payload (RTP + L2CAP excluded) that fits cleanly inside
+/// a single `3-DH5` slot without spilling into a second baseband packet (`1021 - 16 = 1005 B`).
+pub const EDR_3DH5_MAX_MEDIA: u16 = (EDR_3DH5_MAX_ACL - L2CAP_HEADER_SIZE - RTP_HEADER_SIZE) as u16;
+
+/// Target Bluetooth EDR baseband slot boundary used to eliminate split-slot
+/// air-time waste and reduce 2.4 GHz collision probability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdrSlotMode {
+    /// EDR 2 Mbps (`2-DH5`, 679 B ACL ceiling -> 663 B media payload max).
+    TwoDh5,
+    /// EDR 3 Mbps (`3-DH5`, 1021 B ACL ceiling -> 1005 B media payload max).
+    ThreeDh5,
+}
+
+impl EdrSlotMode {
+    pub const fn max_acl_bytes(self) -> usize {
+        match self {
+            EdrSlotMode::TwoDh5 => EDR_2DH5_MAX_ACL,
+            EdrSlotMode::ThreeDh5 => EDR_3DH5_MAX_ACL,
+        }
+    }
+
+    pub const fn max_media_mtu(self) -> u16 {
+        match self {
+            EdrSlotMode::TwoDh5 => EDR_2DH5_MAX_MEDIA,
+            EdrSlotMode::ThreeDh5 => EDR_3DH5_MAX_MEDIA,
+        }
+    }
+}
+
+/// Aligns a peer-negotiated AVDTP media `mtu` strictly within the chosen EDR
+/// baseband slot boundary (`2-DH5` or `3-DH5`) so L2CAP + RTP + media never
+/// overflows by a few bytes into a second split baseband slot.
+pub fn edr_aligned_mtu(negotiated_mtu: u16, mode: EdrSlotMode) -> u16 {
+    negotiated_mtu.min(mode.max_media_mtu())
+}
+
 /// Each encoder output is a packet of its own. libldac sizes each output for
 /// one packet (frames per 2-DH5 / 3-DH5): send it as is, as Android does,
 /// rather than merging outputs. Opus: one frame per packet (Android;
@@ -48,6 +94,10 @@ pub struct Packetizer {
     lhdc_seq: u8,
     /// SSC: packets sent in this stream, the RTP timestamp of the last
     ssc_packets: u32,
+    /// Dynamic 2.4 GHz congestion coalescing: when true for multi-frame codecs
+    /// (`SBC` / `SBC-XQ`), holds partial packets at `end_round` whenever another
+    /// complete frame fits inside the EDR slot boundary, cutting RF packet count.
+    congestion_coalesce: bool,
 }
 
 /// Codec data that fits one media payload of `mtu` bytes (RTP header
@@ -99,7 +149,24 @@ impl Packetizer {
             last_frame_len: 0,
             lhdc_seq: 0,
             ssc_packets: 0,
+            congestion_coalesce: false,
         }
+    }
+
+    /// Creates a packetizer whose effective media MTU is aligned strictly within
+    /// the selected Bluetooth EDR baseband slot boundary (`2-DH5` or `3-DH5`).
+    pub fn new_edr_aligned(kind: CodecKind, mtu: u16, sample_rate: u32, mode: EdrSlotMode) -> Packetizer {
+        Self::new(kind, edr_aligned_mtu(mtu, mode), sample_rate)
+    }
+
+    /// Enables or disables dynamic RF congestion coalescing for multi-frame codecs.
+    pub fn set_congestion_coalesce(&mut self, active: bool) {
+        self.congestion_coalesce = active;
+    }
+
+    /// Maximum codec payload bytes per packet (excluding media payload header).
+    pub fn max_raw_bytes(&self) -> usize {
+        self.max_raw
     }
 
     pub fn reset(&mut self) {
@@ -161,7 +228,7 @@ impl Packetizer {
         // on Marshall Emberton II MTU 660). Holding partial SBC-XQ packets when
         // another frame fits `max_raw` packs uniform MTU-aligned packets with
         // zero runt packets and <= 5.3 ms carry-over latency.
-        if self.kind == CodecKind::SbcXq
+        if (self.kind == CodecKind::SbcXq || (self.congestion_coalesce && self.kind == CodecKind::Sbc))
             && self.frames > 0
             && self.frames < 15
             && self.last_frame_len > 0
@@ -238,6 +305,38 @@ mod tests {
         assert_eq!(out[0].0.len(), 1 + 5 * 119);
         assert_eq!(out[1].1, 5 * 128);
         assert_eq!(out[2].0[0], 2);
+    }
+
+    #[test]
+    fn edr_baseband_slot_alignment_eliminates_split_slot_overflow() {
+        // Peer advertises 1023 B MTU (which would overflow 3-DH5 by 18 bytes after L2CAP+RTP).
+        // `edr_aligned_mtu` caps strictly at 1005 B (`1005 + 16 = 1021 B == 3-DH5`).
+        assert_eq!(edr_aligned_mtu(1023, EdrSlotMode::ThreeDh5), EDR_3DH5_MAX_MEDIA);
+        assert_eq!(usize::from(EDR_3DH5_MAX_MEDIA) + RTP_HEADER_SIZE + L2CAP_HEADER_SIZE, EDR_3DH5_MAX_ACL);
+
+        // Peer on 2-DH5 caps strictly at 663 B (`663 + 16 = 679 B == 2-DH5`).
+        assert_eq!(edr_aligned_mtu(679, EdrSlotMode::TwoDh5), EDR_2DH5_MAX_MEDIA);
+        assert_eq!(usize::from(EDR_2DH5_MAX_MEDIA) + RTP_HEADER_SIZE + L2CAP_HEADER_SIZE, EDR_2DH5_MAX_ACL);
+
+        // SBC-XQ aligned to 3-DH5 packs 5 x 184 B = 920 B + 1 B hdr = 921 B media -> 937 B ACL <= 1021 B
+        let mut p3 = Packetizer::new_edr_aligned(CodecKind::SbcXq, 1023, 48_000, EdrSlotMode::ThreeDh5);
+        let mut pkts = Vec::new();
+        for i in 0..6u32 {
+            p3.push(&[0x9Cu8; 184], 1, i * 128, &mut |pk| pkts.push(pk.payload().len()));
+        }
+        assert_eq!(pkts.len(), 1);
+        assert!(pkts[0] + RTP_HEADER_SIZE + L2CAP_HEADER_SIZE <= EDR_3DH5_MAX_ACL);
+
+        // SBC dynamic congestion coalescing holds partial packets across rounds until full
+        let mut pc = Packetizer::new_edr_aligned(CodecKind::Sbc, 679, 48_000, EdrSlotMode::TwoDh5);
+        pc.set_congestion_coalesce(true);
+        let mut emitted = Vec::new();
+        pc.push(&[0x9Cu8; 119], 1, 0, &mut |pk| emitted.push(pk.payload()[0]));
+        assert_eq!(pc.end_round(&mut |pk| emitted.push(pk.payload()[0])), 0, "must coalesce under RF congestion");
+        assert!(emitted.is_empty());
+        pc.set_congestion_coalesce(false);
+        assert_eq!(pc.end_round(&mut |pk| emitted.push(pk.payload()[0])), 1);
+        assert_eq!(emitted, vec![1]);
     }
 
     #[test]

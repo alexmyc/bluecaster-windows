@@ -16,14 +16,16 @@
 *Hardened Windows systems fork of [BlueCaster](https://github.com/SeiyaFunaokaJP/BlueCaster) (displayed as **Bluetooth Hi-Fi** in the Windows system tray and virtual playback endpoint).*
 *OS Validation Status: **Windows 10 (Build 19045): Maintainer Hardware-Tested | Windows 11: Architecturally Compatible (Pending Maintainer Hardware Run)**.*
 
-### Engineering Highlights at a Glance
+### Engineering Highlights at a Glance (`v2.0.0`)
 
 | Dimension | Verified Result | Evidence |
 |---|---|---|
-| **Audio Pipeline Latency** | **`5.4 µs`** p50 (`0.20%` CPU) LDAC 990 · **`188.1 µs`** p50 (`0.88%` CPU) AAC VBR 5 · **`2.6 µs`** p50 (`0.10%` CPU) SBC-XQ | [`--benchmark-json`](docs/benchmarks.md) |
-| **Real-Time Memory Discipline** | **`0 B`** steady-state Rust heap allocation per audio round across A2DP (`LDAC 990`, `AAC VBR 5`, `SBC-XQ`) & LE | [`a2dp_no_alloc.rs`](app/src/crates/pipeline/tests/a2dp_no_alloc.rs), [`le_no_alloc.rs`](app/src/crates/pipeline/tests/le_no_alloc.rs) |
-| **Memory & Binary Hardening** | **`19/24`** workspace crates zero-`unsafe` (**`16`** `#![forbid(unsafe_code)]`); PE **`GUARD_CF` + `DYNAMIC_BASE` + `NX_COMPAT`** asserted in CI | [`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`docs/security-model.md`](docs/security-model.md) |
-| **Automated Verification** | **`2,400+`** workspace unit, protocol & security tests (`0` warnings, `0` failures); **`0`** crashes in weekly libFuzzer + ASan runs | [`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/fuzz.yml`](.github/workflows/fuzz.yml) |
+| **AVX2 SIMD TPDF Audio DSP** | **`0.270 µs`** (`9.43×` vs scalar) 24-bit MSB `LDAC` · **`0.289 µs`** (`6.96×` vs scalar) 16-bit `AAC`/`SBC-XQ` per 10 ms round | [`simd_dsp.rs`](app/src/crates/win-sys/src/simd_dsp.rs), [`--benchmark-json`](docs/benchmarks.md) |
+| **Audio Pipeline Latency** | **`5.8 µs`** p50 (`0.23%` CPU) LDAC 990 · **`180.5 µs`** p50 (`0.85%` CPU) AAC VBR 5 · **`2.1 µs`** p50 (`0.08%` CPU) SBC-XQ | [`--benchmark-json`](docs/benchmarks.md) |
+| **Sub-ms Clocking & Memory Discipline** | **`123.2 µs`** p50 Windows `HighResTimer` wake jitter · **`< 0.1 ms`** 1-hour virtual-clock drift · **`0 B`** hot-loop Rust heap alloc · `VirtualLock` RAM pinning & 64 B cache-line isolation | [`hires_timer.rs`](app/src/crates/win-sys/src/hires_timer.rs), [`mem_lock.rs`](app/src/crates/win-sys/src/mem_lock.rs), [`a2dp_no_alloc.rs`](app/src/crates/pipeline/tests/a2dp_no_alloc.rs) |
+| **Zero-Alloc Overlapped WinUSB & EDR Packing** | Pre-allocated `VirtualLock` `OVERLAPPED` bulk TX ring (`hEvent \| 1`), `2-DH5`/`3-DH5` baseband slot alignment, live closed-loop ACL RTT / RSSI / LQ telemetry | [`winusb_ring.rs`](app/src/crates/win-sys/src/winusb_ring.rs), [`packetizer.rs`](app/src/crates/pipeline/src/packetizer.rs) |
+| **Privilege Separation & Binary Hardening** | **Medium-Integrity (`RunLevel Limited`) `bluecaster-core.exe`** + minimal `LocalSystem` 4-verb `BlueCasterDriverBroker`; **`19/24`** zero-`unsafe` crates (**`16`** `#![forbid(unsafe_code)]`); CI-asserted PE **`GUARD_CF` + `DYNAMIC_BASE` + `NX_COMPAT`** | [`driver_broker.rs`](app/src/crates/win-sys/src/driver_broker.rs), [`docs/security-model.md`](docs/security-model.md) |
+| **Automated Verification & Chaos Testing** | **`2,424`** passing workspace tests (`0` failures, `0` warnings) incl. full-stack **Mock-HCI E2E** (30,000+ frames, 1-hour drift, ACL stall & USB surprise-removal chaos) + weekly libFuzzer + ASan (`0` crashes) | [`e2e_mock_hci.rs`](app/src/crates/pipeline/tests/e2e_mock_hci.rs), [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
 | **Crash & Driver Safety** | 4-state atomic WAL `DriverJournal` + ACL-locked `%ProgramFiles%\BlueCaster\` & `%ProgramData%\BlueCaster\` `SYSTEM` Boot Recovery | [`driver_journal.rs`](app/src/crates/win-sys/src/driver_journal.rs), [`Install-AutoStart.ps1`](scripts/Install-AutoStart.ps1) |
 
 ---
@@ -56,7 +58,9 @@ While Seiya Funaoka's upstream [BlueCaster](https://github.com/SeiyaFunaokaJP/Bl
 - **Reboot-Free Built-In Adapter Switching & Crash-Safe Persistence ([driver.rs](app/src/crates/win-sys/src/driver.rs), [clippy.toml](clippy.toml), [Restore-BluetoothAdapter.ps1](scripts/Restore-BluetoothAdapter.ps1)):** Adds full BLE+Classic radio quiescing before `BTHUSB -> winusb.inf`, automatic USB port reset recovery when PnP reports pending restart, and crash-safe persistence enforced workspace-wide via `clippy.toml` (`disallowed-methods` banning raw `std::fs::write` in production code).
 - **Zero-Plaintext Secret Transport, Memory Hardening & Fuzzing ([secret_pipe.rs](app/src/crates/win-sys/src/secret_pipe.rs), [dpapi.rs](app/src/crates/win-sys/src/dpapi.rs), [docs/security-model.md](docs/security-model.md), [fuzz/](fuzz/)):** Streams `BTHPORT\Parameters\Keys` exclusively across one-shot SDDL-restricted memory-only named pipes (`PIPE_REJECT_REMOTE_CLIENTS`) with volatile zeroization into Windows DPAPI (`BCDPAPI1`), enforces Control Flow Guard (`/guard:cf`), ASLR, and NX across Rust and C/C++ FFI (verified on release PE headers in CI), and adds OS-independent pure-Rust `fuzz/` harnesses (`fuzz_avdtp_negotiation`, `fuzz_hid_descriptor`).
 - **Zero-Blast, Anti-Phone-Hijack Windows UX ([tray_flyout.rs](app/src/crates/win-sys/src/tray_flyout.rs), [tray_badge.rs](app/src/crates/win-sys/src/tray_badge.rs), [ldac_auto.rs](app/src/core/src/ldac_auto.rs), [bt_profile_guard.rs](app/src/crates/win-sys/src/bt_profile_guard.rs), [Install-VirtualAudioEndpoint.ps1](scripts/Install-VirtualAudioEndpoint.ps1)):** Replaces the GPUI desktop window with a lightweight native Win32 tray flyout, dynamic `LDAC` / `AAC` / `SBC` tray badges, a hidden-when-idle dynamic virtual playback endpoint (`CABLE In 16ch`), AVRCP Absolute Volume sync driving the native Windows top-left Volume OSD, idempotent SMTC pause-only pre-takeover burst protection, explicit-intent standby rules (never stealing active phone connections), and post-`Disconnect` native profile quarantine.
-- **Lean 3-Codec Audio Pipeline, Zero-Alloc Proofs & Telemetry ([convert.rs](app/src/crates/pipeline/src/convert.rs), [packetizer.rs](app/src/crates/pipeline/src/packetizer.rs), [a2dp_no_alloc.rs](app/src/crates/pipeline/tests/a2dp_no_alloc.rs), [afh.rs](app/src/crates/bt-host/src/afh.rs), [benchmark.rs](app/src/core/src/benchmark.rs)):** Pairs a **24-bit / 48 kHz PCM input path with no pre-encoding DSP or bit-depth truncation (LDAC encodes at fixed 990 kbps HQ)** with `AAC VBR 5` (`Afterburner`, 20 kHz bandwidth, TPDF dither, 16-byte LATM peak guard), Dual-Channel `SBC-XQ` (`~552 kbps`, MTU-aligned `125 pkt/s`), persistent AFH Wi-Fi channel avoidance (`afh_warm_seed.json`), counting-allocator zero-alloc hot-loop tests, and a reproducible `--benchmark-json` CLI.
+- **Sub-ms Hardware Clocking, Physical RAM Pinning, AVX2 TPDF DSP & Overlapped WinUSB Ring ([hires_timer.rs](app/src/crates/win-sys/src/hires_timer.rs), [mem_lock.rs](app/src/crates/win-sys/src/mem_lock.rs), [simd_dsp.rs](app/src/crates/win-sys/src/simd_dsp.rs), [winusb_ring.rs](app/src/crates/win-sys/src/winusb_ring.rs), [packetizer.rs](app/src/crates/pipeline/src/packetizer.rs)):** Replaces coarse sleeps with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + `< 50 µs` QPC spin-tail `PhaseLockedPacer` (`123.2 µs` p50 live wake jitter, `< 0.1 ms` 1-hour virtual-clock drift), pins audio/USB slabs via `VirtualLock` with `#[repr(align(64))]` cache-line isolation, dispatches runtime AVX2 8-lane TPDF dithering (`9.43×` speedup on 24-bit LDAC, `6.96×` on 16-bit AAC/SBC-XQ), aligns AVDTP frames strictly to `2-DH5`/`3-DH5` baseband slots with live closed-loop ACL RTT/RSSI/LQ telemetry, and drives direct `WinUsb_WritePipe` (`hEvent | 1`) over a pre-allocated overlapped slab ring.
+- **True Medium-Integrity Privilege Separation (`BlueCasterDriverBroker`) ([driver_broker.rs](app/src/crates/win-sys/src/driver_broker.rs), [Install-AutoStart.ps1](scripts/Install-AutoStart.ps1), [docs/security-model.md](docs/security-model.md)):** Runs `bluecaster-core.exe` unprivileged at **Medium Integrity (`RunLevel Limited`)** while delegating strictly 4 allowlisted PnP/key verbs (`AssignWinUsb`, `RestoreNative`, `RecoverDirtyJournal`, `ExportKeysToCallerPipe`) to a minimal `LocalSystem` SCM broker (`bluecaster-driver.exe broker-service`, zero codecs/BTstack/network) with bidirectional `GetNamedPipeClientProcessId` + `GetSecurityInfo` (`SYSTEM`/`Administrators` owner) verification.
+- **Full-Stack Mock-HCI Drift & Chaos Integration Suite ([e2e_mock_hci.rs](app/src/crates/pipeline/tests/e2e_mock_hci.rs), [a2dp_no_alloc.rs](app/src/crates/pipeline/tests/a2dp_no_alloc.rs), [benchmark.rs](app/src/core/src/benchmark.rs)):** Verifies 30,000+ bit-exact AVDTP frames across `LDAC 990` (`2-DH5`/`3-DH5`) and `SBC-XQ`, 1-hour accelerated clock drift `< 0.1 ms`, AX200 4-slot ACL credit stall recovery, simulated USB surprise removal (`ERROR_DEVICE_NOT_CONNECTED = 1167`) + WAL rollback, zero steady-state allocations across all active codecs, and reproducible `--benchmark-json` (`schema_version = 2`) telemetry.
 
 ---
 
@@ -67,11 +71,11 @@ flowchart LR
     App["Windows Audio Apps<br/>(WASAPI Shared / Exclusive)"]
     VBC["Dynamic Virtual Endpoint<br/>(24-bit / 48 kHz Stereo, Hidden When Idle)"]
     Cap["WASAPI Event Capture<br/>(MMCSS Pro Audio)"]
-    Ring["Lock-Free SPSC Ring<br/>(rtrb, Zero-Alloc)"]
-    Conv["PCM Input Feeder<br/>(LDAC: 24-bit MSB i32)<br/>(AAC/SBC-XQ: 16-bit TPDF Dither)"]
+    Ring["Cache-Line Isolated SPSC Ring<br/>(rtrb · VirtualLock · Zero-Alloc)"]
+    Conv["AVX2 SIMD TPDF DSP<br/>(LDAC: 24-bit MSB i32 · 9.43x)<br/>(AAC/SBC-XQ: 16-bit TPDF · 6.96x)"]
     Enc["Lossy A2DP Encoders<br/>(LDAC 990 | AAC VBR 5 | SBC-XQ)"]
-    BT["BTstack User-Mode Stack<br/>(A2DP + AVRCP AbsVol + BLE HOGP)"]
-    USB["WinUSB HCI Transport<br/>(Microsoft Signed winusb.inf)"]
+    BT["BTstack + Closed-Loop RF Telemetry<br/>(2-DH5/3-DH5 · AVRCP · BLE HOGP)"]
+    USB["Overlapped WinUSB I/O Ring<br/>(VirtualLock Slabs · winusb.inf)"]
     Air["USB Bluetooth Radio<br/>(Audio Sink + BLE Mouse)"]
 
     App --> VBC
@@ -114,7 +118,7 @@ BlueCaster enforces a fail-closed controller policy and clearly separates hardwa
 - **Secure Boot & HVCI Safe:** 100% user-mode Bluetooth stack over Microsoft's signed inbox `winusb.inf` driver; zero unsigned kernel code.
 - **Memory & Binary Hardening:** **19 of 24** active workspace crates contain zero `unsafe` code (**16** enforced via `#![forbid(unsafe_code)]`), compiled for portable **`x86-64-v3`** (with startup CPUID preflight) and hardened with MSVC Control Flow Guard (`/guard:cf`), 64-bit ASLR, NX, and static CRT. Counting-allocator hot-path tests (`a2dp_no_alloc.rs`, `le_no_alloc.rs`) prove zero steady-state Rust heap allocations per audio round across `LDAC 990`, `SBC-XQ`, and `AAC VBR 5`.
 - **SHA-Pinned CI, Release PE Verification & Fuzz Harnesses (CI Smoke-Tested + Scheduled Weekly Runs):** GitHub Actions CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) pins all third-party actions to immutable commit SHAs (monitored weekly by [.github/dependabot.yml](.github/dependabot.yml)), runs `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, full `cargo test --workspace`, `cargo-deny`, `cargo-audit`, builds `--release --locked` binaries and asserts `GUARD_CF` + `DYNAMIC_BASE` + `NX_COMPAT` PE headers, and smoke-tests pure-Rust fuzz targets (`fuzz_avdtp_negotiation`, `fuzz_hid_descriptor`); [.github/workflows/fuzz.yml](.github/workflows/fuzz.yml) runs scheduled weekly 5-minute `cargo fuzz` passes on Linux with libFuzzer + ASan and cached corpora.
-- **Measured Pipeline Efficiency:** On Windows 10 x64 (`--benchmark-json --frames 500`), real convert + encode + packetize latency measures `5.4 µs` p50 (`0.20%` CPU) for `LDAC 990`, `188.1 µs` p50 (`0.88%` CPU, `0 B` hot-loop RSS delta) for `AAC VBR 5`, and `2.6 µs` p50 (`0.10%` CPU, `0 B` hot-loop RSS delta) for `SBC-XQ`. See **[docs/benchmarks.md](docs/benchmarks.md)**.
+- **Measured Pipeline Efficiency (`v2.0.0`):** On Windows 10 x64 (`--benchmark-json --frames 500`), AVX2 TPDF DSP runs at `0.270 µs` (`9.43×` vs scalar) for 24-bit LDAC and `0.289 µs` (`6.96×` vs scalar) for 16-bit AAC/SBC-XQ; full convert + encode + packetize latency measures `5.8 µs` p50 (`0.23%` CPU) for `LDAC 990`, `180.5 µs` p50 (`0.85%` CPU, `0 B` RSS delta) for `AAC VBR 5`, and `2.1 µs` p50 (`0.08%` CPU, `0 B` RSS delta) for `SBC-XQ`; live Windows `HighResTimer` wake jitter measures `123.2 µs` p50. See **[docs/benchmarks.md](docs/benchmarks.md)**.
 
 ---
 
@@ -174,10 +178,10 @@ cargo test --manifest-path fuzz/Cargo.toml
 
 - **[System Architecture](docs/architecture.md)** — Pipeline, crate dependency graph, MMCSS threading model, and state machines.
 - **[Hardware Validation Matrix](docs/hardware-validation-matrix.md)** — Maintainer hardware-tested vs. upstream-loader-path adapters and tested headphones/peripherals.
-- **[Security Model & Threat Analysis](docs/security-model.md)** — Trust boundaries, ACL-hardened Boot Recovery, elevated workspace config boundary, Medium-Integrity roadmap, DPAPI/SDDL key handling, and fuzzing guide.
+- **[Security Model & Threat Analysis](docs/security-model.md)** — Trust boundaries, Medium-Integrity privilege separation (`BlueCasterDriverBroker`), ACL-hardened Boot Recovery, DPAPI/SDDL key handling, and fuzzing guide.
 - **[Security Policy](SECURITY.md)** — Supported versions and private vulnerability reporting.
-- **[Reproducible Benchmarks & A/B Methodology](docs/benchmarks.md)** — Empirical `--benchmark-json` measurements and A/B test protocol.
-- **[Changelog](CHANGELOG.md)** — Release history (`v1.0.0`).
+- **[Reproducible Benchmarks & A/B Methodology](docs/benchmarks.md)** — Empirical `--benchmark-json` measurements (`v2.0.0`) and A/B test protocol.
+- **[Changelog](CHANGELOG.md)** — Release history (`v2.0.0`, `v1.0.0`).
 - **[License](LICENSE)**, **[Notice](NOTICE)** & **[Third-Party Notices](THIRD_PARTY_NOTICES.md)** — Complete licensing, patent, and trademark compliance documentation.
 
 ---

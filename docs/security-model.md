@@ -17,19 +17,19 @@ BlueCaster replaces Windows' kernel-mode Bluetooth audio path (`BTHUSB` / `BthA2
 
 ## 2. Privilege & Trust Boundaries
 
-### 2.1 Current Process & Privilege Architecture
+### 2.1 Process & Privilege Separation Architecture (`v2.0.0`)
 
 ```mermaid
 flowchart TB
-    subgraph User["User Interactive Session"]
-        Core["bluecaster-core.exe<br/>(Tray, WASAPI, Codecs, BTstack, WinUSB)"]
-        Pipe["Named Pipe \\.\pipe\bluecaster-SID<br/>(SDDL: User + SYSTEM, Reject Remote)"]
+    subgraph User["User Interactive Session — Medium Integrity (Standard User)"]
+        Core["bluecaster-core.exe<br/>(RunLevel Limited: Tray, WASAPI, AVX2 TPDF DSP,<br/>libldac/FDK-AAC/SBC-XQ, BTstack, Overlapped WinUSB)"]
+        Pipe["User Control Pipe \\.\pipe\bluecaster-SID<br/>(SDDL: User + SYSTEM, Reject Remote)"]
     end
 
-    subgraph Elevated["Short-Lived Elevated Boundary (Admin / SYSTEM)"]
-        Drv["bluecaster-driver.exe<br/>(SetupAPI DiInstallDevice, Strict DriverJournal WAL)"]
-        Keys["BTHPORT\Parameters\Keys Reader<br/>(Memory-Only Secret Pipe -> DPAPI)"]
-        Boot["AtStartup SYSTEM Task<br/>(%ProgramFiles%\BlueCaster\bluecaster-driver.exe)<br/>Journal & Log: %ProgramData%\BlueCaster\<br/>icacls Write: SYSTEM + Administrators Only"]
+    subgraph Broker["Minimal Privileged Driver Broker (NT AUTHORITY\LocalSystem)"]
+        Svc["BlueCasterDriverBroker SCM Service<br/>(%ProgramFiles%\BlueCaster\bluecaster-driver.exe broker-service)<br/>Zero Audio Codecs · Zero BTstack · Zero Network Stack"]
+        BrokerPipe["Broker Pipe \\.\pipe\BlueCaster-DriverBroker-v1<br/>(SDDL: SY/BA Full + IU Read/Write Only, Reject Remote,<br/>GetNamedPipeClientProcessId + Token Integrity Check)"]
+        Boot["AtStartup SYSTEM Task<br/>(%ProgramFiles%\BlueCaster\bluecaster-driver.exe restore-dirty)<br/>Journal & Logs: %ProgramData%\BlueCaster\<br/>icacls Write: SYSTEM + Administrators Only"]
     end
 
     subgraph Kernel["Windows Kernel (Signed Inbox Only)"]
@@ -38,18 +38,19 @@ flowchart TB
     end
 
     Core -->|"IPC / CLI (Restricted)"| Pipe
-    Core -->|"Short-Lived Action: assign / restore / windows-keys"| Drv
-    Drv -->|"One-Shot Secret Pipe (SDDL, MaxInstances=1)"| Core
-    Drv -->|"PnP Driver Switch"| WinUSB
-    Drv -->|"PnP Driver Restore"| BthUSB
-    Boot -->|"On Boot: restore-dirty"| Drv
+    Core -->|"Strict 4-Verb Typed RPC<br/>(Verifies Pipe Owner = SY/BA)"| BrokerPipe
+    BrokerPipe --> Svc
+    Svc -->|"One-Shot Secret Pipe (SDDL, MaxInstances=1)"| Core
+    Svc -->|"PnP Driver Switch (WAL Journal)"| WinUSB
+    Svc -->|"PnP Driver Restore (WAL Journal)"| BthUSB
+    Boot -->|"On Boot: restore-dirty"| BthUSB
 ```
 
 | Component | Purpose | Privilege Level | Binary Location / ACL | Network Access |
 |---|---|---|---|---|
-| `bluecaster-driver.exe` (Interactive) | SetupAPI `DiInstallDevice` (`assign` / `restore` / `restore-dirty`), `BTHPORT\Parameters\Keys` export | Administrator | **Protected `%ProgramFiles%\BlueCaster\bluecaster-driver.exe`** when invoked by protected-path `bluecaster-core.exe` (sibling executable; or workspace `target\release\` during local development) | None |
-| `Bluetooth Hi-Fi Boot Recovery` | Inspects `%ProgramData%\BlueCaster\driver_takeover_journal.json` on OS boot and restores native `BTHUSB` if left dirty, logging to `%ProgramData%\BlueCaster\boot-recovery.log` | `NT AUTHORITY\SYSTEM` | **Protected `%ProgramFiles%\BlueCaster\bluecaster-driver.exe`** (`Users: RX`) and **protected `%ProgramData%\BlueCaster\`** (`Users: R`) — `icacls /inheritance:r` restricts write/modify strictly to `SYSTEM` and `Administrators`; `bluecaster-driver.exe` enforces `FILE_FLAG_OPEN_REPARSE_POINT` + `FILE_ATTRIBUTE_REPARSE_POINT` rejection on log/journal handles and validates `USB\VID_XXXX&PID_YYYY\...` + Bluetooth device class before PnP restoration | None |
-| `bluecaster-core.exe` | System tray, WASAPI capture, active encoders (`libldac`, `fdk-aac`, Rust `SBC-XQ`), BTstack HCI/A2DP/AVRCP/HOGP, WinUSB I/O | Interactive user (or elevated logon task for UAC-free silent auto-switch) | **Protected `%ProgramFiles%\BlueCaster\bluecaster-core.exe`** when installed via `Install-AutoStart.ps1` (`icacls /inheritance:r`, write: `SYSTEM` + `Administrators`, `Users: RX`), receiving explicit `--workspace <dir>` so local `config\` and `data\` resolve cleanly | Optional on-demand VB-CABLE HTTPS download with SHA-256 verification only |
+| `bluecaster-core.exe` | System tray, WASAPI capture, AVX2 TPDF DSP, active encoders (`libldac`, `fdk-aac`, Rust `SBC-XQ`), BTstack HCI/A2DP/AVRCP/HOGP, Overlapped WinUSB I/O | **Medium Integrity (`RunLevel Limited` / Standard User)** via `Install-AutoStart.ps1` (zero `SeLoadDriverPrivilege` / `SeDebugPrivilege` / HKLM write rights) | **Protected `%ProgramFiles%\BlueCaster\bluecaster-core.exe`** (`icacls /inheritance:r`, write: `SYSTEM` + `Administrators`, `Users: RX`), receiving explicit `--workspace <dir>` so local `config\` and `data\` resolve cleanly | Optional on-demand VB-CABLE HTTPS download with SHA-256 verification only |
+| `BlueCasterDriverBroker` (`bluecaster-driver.exe broker-service`) | Minimal SCM PnP broker executing strictly the 4 allowlisted verbs (`AssignWinUsb`, `RestoreNative`, `RecoverDirtyJournal`, `ExportKeysToCallerPipe`) with zero audio codecs, zero BTstack code, and zero network stack | `NT AUTHORITY\LocalSystem` | **Protected `%ProgramFiles%\BlueCaster\bluecaster-driver.exe`** (`icacls /inheritance:r`, write: `SYSTEM` + `Administrators`, `Users: RX`); local-only named pipe `\\.\pipe\BlueCaster-DriverBroker-v1` (`FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, Interactive Users lack `FILE_APPEND_DATA`) | None |
+| `Bluetooth Hi-Fi Boot Recovery` | Inspects `%ProgramData%\BlueCaster\driver_takeover_journal.json` on OS boot and restores native `BTHUSB` if left dirty, logging to `%ProgramData%\BlueCaster\boot-recovery.log` | `NT AUTHORITY\SYSTEM` | **Protected `%ProgramFiles%\BlueCaster\bluecaster-driver.exe`** (`Users: RX`) and **protected `%ProgramData%\BlueCaster\`** (`Users: R`) — `icacls /inheritance:r` restricts write/modify strictly to `SYSTEM` and `Administrators`; enforces `FILE_FLAG_OPEN_REPARSE_POINT` + `FILE_ATTRIBUTE_REPARSE_POINT` rejection and validates `USB\VID_XXXX&PID_YYYY\...` + Bluetooth device class before PnP restoration | None |
 
 ### 2.2 Trust Boundaries & Mitigations
 
@@ -75,15 +76,21 @@ When `Install-AutoStart.ps1` launches ACL-locked `%ProgramFiles%\BlueCaster\blue
 | `config/ldac_config.json` | `auto_switch.*` (`disconnect_debounce_ms`, `connect_timeout_ms`, `reconnect_cooldown_secs`, `poll_interval_ms`, `enabled`, `dry_run`) | Plain numeric timers and booleans clamped to safe minimums (e.g., poll/debounce bounds); never influence driver paths or file permissions |
 | `config/adapter_pin.json` | `instance_id`, `vid_pid_prefix`, `pinned_inf`, `pinned_section`, `pinned_version`, `pinned_service`, `pinned_class_guid`, `pinned_lower_filters`, `refuse_unpinned_fallback`, `quiesce_windows_radio` | Read strictly from `<workspace>\config\adapter_pin.json` when `--workspace` is set (zero CWD fallback); matched against live SetupAPI Driver Store entries (`SetupDiBuildDriverInfoList` + INF version/service verification under `%SystemRoot%\INF`) — never executes arbitrary paths or installs unsigned INFs |
 
-### 2.4 Architectural Roadmap: Full Medium-Integrity De-Elevation
+### 2.4 Medium-Integrity Privilege Separation (`BlueCasterDriverBroker` — Shipped in `v2.0.0`)
 
-Today, unattended silent logon auto-switching (`Install-AutoStart.ps1`) runs `bluecaster-core.exe` in an elevated logon task so it can invoke `bluecaster-driver.exe` without a UAC prompt. Because `bluecaster-core.exe` parses untrusted wireless frames and runs C/C++ encoders (`BTstack`, `libldac`, `fdk-aac`), reducing its privilege level to **Medium Integrity** is the top defense-in-depth item on the roadmap:
+Because `bluecaster-core.exe` parses untrusted over-the-air Bluetooth frames and executes C/C++ media encoders (`BTstack`, `libldac`, `fdk-aac`), **`v2.0.0`** separates the process into an unprivileged **Medium-Integrity (`RunLevel Limited`) core** and a minimal **`LocalSystem` SCM Driver Broker (`BlueCasterDriverBroker`)** implemented in `win_sys::driver_broker` and `bluecaster-driver.exe broker-service`:
 
-1. **Minimal Privileged PnP Broker Service (SCM, `LocalSystem` or Virtual Service Account):**
-   - Installed strictly inside `%ProgramFiles%\BlueCaster\` with locked ACLs, exposing a local-only SDDL-protected named pipe restricted to interactive console users.
-   - Verifies caller identity (`GetNamedPipeClientProcessId` + `ImpersonateNamedPipeClient`) and enforces a 4-verb typed RPC allowlist (`AssignWinUsb`, `RestoreNative`, `RecoverDirtyJournal`, `ExportKeysToCallerPipe`) with zero audio codecs, zero BTstack code, and zero network stack.
-2. **Medium-Integrity `bluecaster-core.exe`:**
-   - Runs as a standard unprivileged user process (zero `SeLoadDriverPrivilege` / `SeDebugPrivilege` / HKLM write rights), opening the WinUSB interface directly from Medium Integrity.
+| RPC Verb (`#[serde(deny_unknown_fields)]`) | Validated Inputs | Privilege / Security Enforcement |
+|---|---|---|
+| `AssignWinUsb` | Validated 3-segment `USB\VID_XXXX&PID_YYYY\<id>`, optional journal/pin paths | Rejects non-USB buses (`PCI\`, `ACPI\`, `ROOT\`) and `..` traversal; strips `allow_experimental`, `force_unsupported`, and `skip_recovery_check` for all Medium-Integrity callers (`integrity < 0x3000`); enforces WAL journal + Boot Recovery preflight |
+| `RestoreNative` | Validated `USB\VID_XXXX&PID_YYYY\<id>`, optional `keys_pipe` (`\\.\pipe\BluetoothHiFi-*`), optional `oemNN.inf` list (`<= 16`) | Rejects arbitrary file paths or non-OEM INF names; consumes keys strictly in memory via `win_sys::secret_pipe` and zeroizes RAM immediately |
+| `RecoverDirtyJournal` | Optional `journal_path`, `dry_run` flag | Inspects `%ProgramData%\BlueCaster\driver_takeover_journal.json` with reparse-point rejection and restores native `BTHUSB` if dirty |
+| `ExportKeysToCallerPipe` | Validated 6-octet MAC `radio_address`, `out_pipe` (`\\.\pipe\BluetoothHiFi-*`) | Streams `BTHPORT\Parameters\Keys` strictly to the caller's SDDL-restricted `OneShotReceiver` pipe and zeroizes RAM immediately; never writes plaintext keys to disk or the broker response JSON |
+
+**Bidirectional Authentication & Anti-Spoofing (`win_sys::driver_broker`):**
+1. **Server verifies client:** Reads request frame (`<= 256 KiB`), calls `GetNamedPipeClientProcessId` + `ImpersonateNamedPipeClient` + `OpenThreadToken` (`RevertToSelf` immediately, aborting on failure), rejects Low-Integrity / AppContainer callers (`integrity < 0x2000`), and rejects non-console / Session-0 unprivileged callers.
+2. **Client verifies server:** Opens `\\.\pipe\BlueCaster-DriverBroker-v1` with `SECURITY_IDENTIFICATION` (never full impersonation) and calls `GetSecurityInfo` (`OWNER_SECURITY_INFORMATION`), refusing any pipe not owned by `NT AUTHORITY\SYSTEM` (`S-1-5-18`) or `BUILTIN\Administrators` (`S-1-5-32-544`) to defeat local pipe squatting.
+3. **Graceful Local-Dev Fallback:** When `bluecaster-core.exe` runs unprivileged without `BlueCasterDriverBroker` installed, `app/src/core/src/driver.rs` falls back transparently to `session_host::elevation::driver_helper` (UAC prompt).
 
 ---
 
@@ -174,6 +181,6 @@ cargo +nightly fuzz run fuzz_hid_descriptor --fuzz-dir fuzz --features libfuzzer
 |---|---|---|
 | **Done** | ACL-Locked `%ProgramFiles%\BlueCaster\` + `%ProgramData%\BlueCaster\` `SYSTEM` Boot Recovery, Reparse-Point Guard & Strict `DriverJournal` (Corrupt + Dirty-Overwrite Refusal + PnP Class Validation) | Shipped (`Install-AutoStart.ps1`, `fs.rs`, `driver_journal.rs`, `driver.rs`) |
 | **Done** | Pure-Rust OTA Parser Fuzz Harnesses (`fuzz_avdtp_negotiation`, `fuzz_hid_descriptor`), SHA-Pinned CI + Weekly `fuzz.yml`, and A2DP Hot-Path Zero-Alloc Verification (`a2dp_no_alloc.rs`) | Shipped (`fuzz/`, `pipeline/tests/a2dp_no_alloc.rs`, `.github/workflows/`) |
-| **P1** | **Medium-Integrity De-Elevation Broker Service** | Move `DiInstallDevice` and `BTHPORT` key reads into a minimal allowlisted SCM service so `bluecaster-core.exe` runs unprivileged |
-| **P2** | **Adaptive Clock-Drift PI Compensation** | Integrate closed-loop PI ratio tracking (`dsp::drift`) for multi-hour WASAPI-to-Bluetooth clock skew compensation |
-| **P2** | **Mock-HCI CI Integration Suite** | Deterministic end-to-end A2DP + AVRCP + BLE HOGP + `DriverJournal` state-machine tests over a virtual HCI loopback |
+| **Done** | **Medium-Integrity De-Elevation Broker Service (`v2.0.0`)** | Shipped (`win_sys::driver_broker`, `bluecaster-driver.exe broker-service`, `Install-AutoStart.ps1` `RunLevel Limited` core) |
+| **Done** | **Full-Stack Mock-HCI E2E Drift & Chaos Integration Suite (`v2.0.0`)** | Shipped (`pipeline/tests/e2e_mock_hci.rs`: 10,000+ frames LDAC/SBC-XQ, 1-hour virtual clock drift `< 0.1 ms`, ACL stall + USB surprise removal chaos) |
+| **P2** | **Adaptive Closed-Loop Audio Resampling PI Tracking** | Extend fixed QPC hardware pacing (`win_sys::hires_timer`) with dynamic WASAPI-to-Bluetooth fractional sample-rate drift compensation (`dsp::drift`) |

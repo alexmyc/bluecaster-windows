@@ -313,6 +313,9 @@ pub(crate) struct HostApp {
     /// Packets), by connection handle; logged when the handle disconnects,
     /// so a CIS that never had one shows 0 (issue #86: MediaTek ISO)
     completed_by_handle: std::collections::BTreeMap<u16, u64>,
+    /// Per-handle FIFO of host ACL media submission timestamps for closed-loop
+    /// `HCI_Number_Of_Completed_Packets` round-trip completion latency (µs).
+    acl_tx_times: std::collections::BTreeMap<u16, std::collections::VecDeque<Instant>>,
     rtk_version_seen: bool,
     rtk_lmp_first: u16,
     rtk_verify_pending: bool,
@@ -540,6 +543,7 @@ impl HostApp {
             debug_command: None,
             debug_command_sent: None,
             completed_by_handle: Default::default(),
+            acl_tx_times: Default::default(),
             rtk_version_seen: false,
             rtk_lmp_first: 0,
             rtk_verify_pending: false,
@@ -1601,6 +1605,16 @@ impl HostApp {
                     let acl_len = usize::from(stack.max_acl_data_packet_length()).max(1);
                     let acl = (bytes + L2CAP_HEADER_SIZE).div_ceil(acl_len);
                     self.stats.acl_packets_sent.fetch_add(acl as u64, Ordering::Relaxed);
+                    if let Some(h) = self.media_acl {
+                        let q =
+                            self.acl_tx_times.entry(h).or_insert_with(|| std::collections::VecDeque::with_capacity(64));
+                        for _ in 0..acl {
+                            if q.len() >= 64 {
+                                let _ = q.pop_front();
+                            }
+                            q.push_back(now);
+                        }
+                    }
                     self.sample_controller_backlog(stack);
                     tracing::trace!(
                         "media: sent {} bytes, ts {}, marker {}, rtp {}, queued {depth}",
@@ -1662,8 +1676,24 @@ impl HostApp {
         }
         if ev == HCI_EVENT_NUMBER_OF_COMPLETED_PACKETS {
             tracing::trace!("HCI completed packets: {:02X?}", p.get(2..));
+            let now = Instant::now();
             for (handle, n) in completed_counts(p) {
                 *self.completed_by_handle.entry(handle).or_default() += u64::from(n);
+                if Some(handle) == self.media_acl
+                    && let Some(q) = self.acl_tx_times.get_mut(&handle)
+                {
+                    let mut latest_rtt_us = None;
+                    for _ in 0..n {
+                        if let Some(sent_at) = q.pop_front() {
+                            latest_rtt_us = Some(
+                                now.saturating_duration_since(sent_at).as_micros().min(u128::from(u32::MAX)) as u32,
+                            );
+                        }
+                    }
+                    if let Some(rtt) = latest_rtt_us {
+                        self.stats.record_acl_rtt_us(rtt);
+                    }
+                }
             }
         }
         // The controller's SCO buffer length, which BTstack's H2 path
@@ -2021,6 +2051,7 @@ impl HostApp {
                     hci_error_string(reason),
                     self.completed_by_handle.remove(&handle).unwrap_or(0)
                 );
+                self.acl_tx_times.remove(&handle);
                 // The audio connection's SCO link: released even if HFP
                 // never says so
                 if u8_at(p, 2) == Some(0) {
@@ -2170,6 +2201,7 @@ impl HostApp {
             tracing::info!("shared radio: observing LE advertisements during classic audio");
         }
         self.completed_by_handle.clear();
+        self.acl_tx_times.clear();
         // MediaTek controllers: the ISO setup command, or Developer > Debug's
         // (set to go before reset, the MediaTek loader sent that already)
         self.debug_command_sent = None;

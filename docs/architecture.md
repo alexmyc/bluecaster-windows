@@ -18,17 +18,17 @@ flowchart LR
         VBC["CABLE In 16ch<br/>(24-bit / 48 kHz Stereo, SysFx Off)<br/>Hidden When Idle"]
     end
 
-    subgraph Core["bluecaster-core.exe (MMCSS Pro Audio / Zero-Alloc Hot Path)"]
+    subgraph Core["bluecaster-core.exe (Medium Integrity · MMCSS Pro Audio · Zero-Alloc Hot Path)"]
         Cap["WASAPI Event Capture<br/>(AUDCLNT_STREAMFLAGS_EVENTCALLBACK)"]
-        Ring["Lock-Free SPSC Ring<br/>(rtrb, LowLatency Preset)"]
-        Conv["PCM Input Feeder<br/>(LDAC: 24-bit MSB i32, no pre-encoding DSP/truncation)<br/>(AAC/SBC-XQ: f32 -> 16-bit TPDF Dither)"]
+        Ring["Cache-Line Isolated SPSC Ring<br/>(rtrb · #[repr(align(64))] · VirtualLock)"]
+        Conv["AVX2 SIMD TPDF DSP (win-sys::simd_dsp)<br/>(LDAC: 24-bit MSB i32 · 9.43x speedup)<br/>(AAC/SBC-XQ: 16-bit TPDF · 6.96x speedup)"]
         Enc["Lossy A2DP Encoders<br/>(libldac HQ 990 | FDK-AAC VBR 5 | Rust SBC-XQ)"]
-        Pkt["A2DP RTP / Media Packetizer<br/>(MTU-Aligned Frame Packing)"]
-        BT["BTstack Engine<br/>(A2DP + AVRCP AbsVol + BLE HOGP Mouse)"]
+        Pkt["EDR Slot-Aligned Packetizer<br/>(2-DH5 679 B / 3-DH5 1021 B · Congestion Coalescing)"]
+        BT["BTstack Engine + Closed-Loop RF Telemetry<br/>(A2DP + AVRCP AbsVol + BLE HOGP + ACL RTT EWMA)"]
     end
 
-    subgraph USB["USB HCI Transport"]
-        Nusb["hci-transport (nusb / WinUSB Bulk+Int)<br/>Zero-Alloc Packet Dispatch"]
+    subgraph USB["Pre-Allocated Overlapped WinUSB I/O Ring"]
+        RingIO["hci-transport (rtrb -> OverlappedBulkTxRing)<br/>VirtualLock Slabs · WinUsb_WritePipe (hEvent|1)"]
         Radio["USB Bluetooth Controller<br/>(e.g. Intel AX200 8087:0029)"]
     end
 
@@ -39,20 +39,26 @@ flowchart LR
     Conv --> Enc
     Enc --> Pkt
     Pkt --> BT
-    BT --> Nusb
-    Nusb --> Radio
+    BT --> RingIO
+    RingIO --> Radio
 ```
 
-### Key Pipeline Properties
+### Key Pipeline Properties (`v2.0.0`)
 
-1. **24-bit / 48 kHz PCM Input Path with No Pre-Encoding DSP or Bit-Depth Truncation:**
+1. **24-bit / 48 kHz PCM Input Path with AVX2 SIMD TPDF DSP & Physical RAM Locking:**
    - Dynamically unhides and renames `CABLE In 16ch` (`<Headphone> (Bluetooth Hi-Fi)`) at 24-bit / 48,000 Hz stereo with Windows system audio enhancements disabled (`Disable_SysFx`), Exclusive Mode permitted (`AllowExclusive` + `ExclusivePriority`), and a `-0.14 dB` shared-mode session ceiling (`0.984`) to prevent Windows `CAudioLimiter` peak clipping without adding artificial EQ or resampling.
-   - Note on lossy Bluetooth RF codecs: LDAC, AAC, and SBC-XQ are perceptual lossy codecs over Bluetooth radio (**LDAC encodes at fixed 990 kbps HQ**). BlueCaster keeps the **host capture-to-encoder PCM input path** free of pre-encoding DSP or bit-depth truncation (`f32` -> round-to-nearest 24-bit MSB `i32` for `libldac`, or ±1 LSB **TPDF dithering** `~ -93 dBFS` flat noise floor for 16-bit `fdk-aac` and `SBC-XQ`) so zero avoidable Windows mixer distortion or truncation harmonics enter the encoder.
+   - Explicit runtime-dispatched `std::arch::x86_64` AVX2 SIMD kernels (`win_sys::simd_dsp`, with portable scalar fallback) run 8-lane SplitMix64-seeded `xorshift32` TPDF dithering directly on capture buffers: **`f32 -> i24` MSB-aligned `i32`** (`-141 dBFS` floor, `0.270 µs`/10 ms round, **`9.43×`** faster than scalar) for `libldac`, and **`f32 -> i16`** (`-93 dBFS` flat floor, `0.289 µs`/10 ms round, **`6.96×`** faster than scalar) for `fdk-aac` and `SBC-XQ`.
+   - Real-time scratchpads and Overlapped USB transfer slabs are pinned in physical RAM via `VirtualLock` (`win_sys::mem_lock::PinnedSlab`, gracefully degrading on working-set quota limits) and hot producer/consumer atomics are isolated on 64-byte cache lines (`#[repr(align(64))]`) to prevent false sharing.
    - Built-in laptop speakers (`Speakers (Realtek Audio)`) are never muted or hijacked. When headphones disconnect, Windows restores the pre-session output device and hides the virtual endpoint again.
-2. **Active 3-Codec A2DP Stack:**
-   - **LDAC 990 (`libldac`):** Fixed `990 kbps` (`EQMID_HQ`), 24-bit / 48 kHz `S32` input, RTP + 1-byte media payload header, `2-DH5` / `3-DH5` aligned (`187.5 pkt/s`).
-   - **AAC VBR 5 (`fdk-aac`):** 16-bit TPDF / 48 kHz, in-band LATM (`TT_MP4_LATM_MCP1`), `AACENC_AFTERBURNER = 1`, explicit `20 kHz` bandwidth override (lifting FDK-AAC's 17 kHz default cap), and `16 B` LATM header reserve subtracted from `AACENC_PEAK_BITRATE` to prevent transient MTU overshoots.
-   - **SBC-XQ (`codec::sbc`, safe Rust Bluedroid port):** 16-bit TPDF / 48 kHz, Dual Channel, 16 blocks, 8 subbands, bitpool `43` (`~552 kbps`, safely clamped to peer `max_bitpool`), with `Packetizer::end_round` partial-frame holding (`125 pkt/s`, eliminating +40% runt-packet RF overhead).
+2. **EDR Baseband Slot Alignment & Closed-Loop RF Link Telemetry:**
+   - Aligns AVDTP media payloads strictly within Bluetooth Classic EDR baseband slot ceilings (`2-DH5`: `679 B` ACL -> `663 B` media ceiling; `3-DH5`: `1021 B` ACL -> `1005 B` media ceiling) so L2CAP + RTP + media frames never overflow by a few bytes into a second split slot.
+   - Tracks per-handle `HCI_Number_Of_Completed_Packets` round-trip latency (`acl_rtt_ewma_us`) plus lock-free RSSI / Link Quality gauges in `bt_host::LinkStats` (rendered live in the tray flyout) and engages dynamic congestion coalescing during transient 2.4 GHz stalls.
+3. **Pre-Allocated Overlapped WinUSB I/O Descriptor Ring (`win_sys::winusb_ring`):**
+   - Replaces heap-allocated `Vec<u8>` channel queues on the ACL TX path with a lock-free `rtrb` SPSC byte ring feeding `OverlappedBulkTxRing`: 8 pre-allocated, `VirtualLock`-pinned slabs with direct `WinUsb_WritePipe` / `WinUsb_GetOverlappedResult` / `WinUsb_AbortPipe` / `WinUsb_ResetPipe` using `hEvent | 1` (bypassing `nusb`'s IOCP cleanly while keeping `hci-transport` 100% `#![forbid(unsafe_code)]`).
+4. **Active 3-Codec A2DP Stack:**
+   - **LDAC 990 (`libldac`):** Fixed `990 kbps` (`EQMID_HQ`), AVX2 24-bit MSB TPDF / 48 kHz `S32` input, `661 B` media payload (`677 B` ACL `<= 679 B` `2-DH5`, `187.5 pkt/s`).
+   - **AAC VBR 5 (`fdk-aac`):** AVX2 16-bit TPDF / 48 kHz, in-band LATM (`TT_MP4_LATM_MCP1`), `AACENC_AFTERBURNER = 1`, explicit `20 kHz` bandwidth override, and `16 B` LATM header reserve subtracted from `AACENC_PEAK_BITRATE`.
+   - **SBC-XQ (`codec::sbc`, safe Rust Bluedroid port):** AVX2 16-bit TPDF / 48 kHz, Dual Channel, 16 blocks, 8 subbands, bitpool `43` (`~552 kbps`, safely clamped to peer `max_bitpool`), with `Packetizer::end_round` partial-frame holding (`125 pkt/s`, `569 B` ACL `<= 2-DH5`).
 
 ---
 
@@ -105,8 +111,9 @@ flowchart TD
 | Thread | Ownership | Scheduling / Priority | Blocking / Allocation Policy |
 |---|---|---|---|
 | **WASAPI Capture Thread** | `audio-capture` | MMCSS `Pro Audio` (`AvSetMmThreadCharacteristicsW`) + Event-driven (`AUDCLNT_STREAMFLAGS_EVENTCALLBACK`) | Lock-free push into `rtrb` SPSC byte ring; zero heap allocation in steady state |
-| **Audio Encode & Packetize Thread** | `pipeline` | MMCSS `Pro Audio`, `10 ms` paced rounds; EcoQoS / timer-throttling suppressed (`PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`) | Lock-free pop from `rtrb`, pre-allocated PCM/output buffers, lock-free push to `bt_host::MediaSink` (zero heap allocation, zero mutexes) |
-| **BTstack & WinUSB I/O Thread** | `bt-host` / `hci-transport` | High priority; drives USB Bulk/Interrupt transfers via `nusb` + `Number_Of_Completed_Packets` ACL credit pacing | Bounded ACL/L2CAP buffers; zero-copy packet dispatch |
+| **Audio Encode & Packetize Thread** | `pipeline` | MMCSS `Pro Audio`, QPC `HighResTimer` (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + `< 50 µs` spin-tail); EcoQoS / timer-throttling suppressed (`PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`) | Lock-free pop from `#[repr(align(64))]`-isolated `rtrb`, `VirtualLock`-pinned scratchpads, AVX2 TPDF DSP, lock-free push to `bt_host::MediaSink` (zero heap allocation, zero mutexes) |
+| **BTstack & Overlapped WinUSB I/O Thread** | `bt-host` / `hci-transport` | High priority; lock-free `rtrb` byte ring into `OverlappedBulkTxRing` (`VirtualLock` slabs, direct `WinUsb_WritePipe` `hEvent \| 1`) + `Number_Of_Completed_Packets` ACL RTT tracking | Zero-alloc pre-allocated overlapped descriptor ring; immediate `WinUsb_AbortPipe` / `WinUsb_ResetPipe` stall & surprise-removal handling |
+| **Privileged Driver Broker Service** | `bluecaster-driver` (`BlueCasterDriverBroker`) | `NT AUTHORITY\LocalSystem` SCM service (minimal binary: zero codecs, zero BTstack, zero network stack) | Serialized local-only SDDL named pipe (`4`-verb typed RPC allowlist, `GetNamedPipeClientProcessId` integrity check) enabling **Medium-Integrity (`RunLevel Limited`) `bluecaster-core.exe`** |
 | **Tray UI & AutoSwitch Thread** | `bluecaster-core-exe` | Standard interactive thread (Windows message pump, `PowerEvent`, `WM_ENDSESSION`, `NativeBtWatcher`, tray flyout) | Never touches real-time audio path; communicates via channels/atomics |
 | **HID Stuck-Input Watchdog** | `win-sys::hid_guard` (child process) | Idle wait on parent process handle (`WaitForMultipleObjects`) | Releases any held BLE mouse/keyboard keys/buttons if `bluecaster-core.exe` crashes |
 

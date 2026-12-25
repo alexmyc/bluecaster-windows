@@ -8,9 +8,10 @@ publish.workspace = true
 
 [dependencies]
 btstack-sys.workspace = true
+rtrb.workspace = true
 tracing.workspace = true
 nusb = "0.2.8"
-# SCO over WinUSB isochronous pipes (usb.rs), the FFI side
+# SCO over WinUSB isochronous pipes (usb.rs) and Overlapped bulk TX ring
 win-sys.workspace = true
 
 [lints]

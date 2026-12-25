@@ -92,6 +92,9 @@ pub struct FlyoutModel {
     pub subtitle: String,
     pub hid_line: String,
     pub hid_connected: bool,
+    /// Optional closed-loop RF link telemetry line shown while streaming
+    /// (e.g. `"RF Link: RTT 4.1 ms · ACL 1 · RSSI -2 dB · LQ 255"`).
+    pub rf_telemetry_line: Option<String>,
     /// True when idempotent SMTC auto-pause paused active playback upon headphone
     /// connect — renders the contextual Windows 10 info banner with `Resume Play`.
     pub auto_paused_banner: bool,
@@ -111,6 +114,7 @@ impl Default for FlyoutModel {
             subtitle: "Native Windows BT".into(),
             hid_line: "HID: Managed by Native Windows BT".into(),
             hid_connected: false,
+            rf_telemetry_line: None,
             auto_paused_banner: false,
             selected_codec: FlyoutCodec::Ldac990,
             devices: Vec::new(),
@@ -167,6 +171,7 @@ struct Layout {
     height: i32,
     header_rect: BoxRect,
     hid_badge_rect: BoxRect,
+    rf_telemetry_rect: Option<BoxRect>,
     banner_div_y: Option<i32>,
     banner_rect: Option<BoxRect>,
     resume_btn: Option<BoxRect>,
@@ -201,7 +206,18 @@ fn compute_layout(model: &FlyoutModel, dpi: u32) -> Layout {
 
     // 2. Compact HID status badge strip (0px sharp corners)
     let hid_badge_rect = BoxRect { left: pad, top: y, right: width - pad, bottom: y + s(24) };
-    y = hid_badge_rect.bottom + s(12);
+    y = hid_badge_rect.bottom;
+
+    // 2b. Optional closed-loop RF link telemetry strip (RTT, ACL backlog, RSSI, LQ)
+    let rf_telemetry_rect = if model.rf_telemetry_line.is_some() {
+        y += s(5);
+        let r = BoxRect { left: pad, top: y, right: width - pad, bottom: y + s(16) };
+        y = r.bottom + s(10);
+        Some(r)
+    } else {
+        y += s(12);
+        None
+    };
 
     // 3. Optional Contextual Auto-Pause Banner (only shown when playback was paused for device switch)
     let (banner_div_y, banner_rect, resume_btn) = if model.auto_paused_banner {
@@ -274,6 +290,7 @@ fn compute_layout(model: &FlyoutModel, dpi: u32) -> Layout {
         height,
         header_rect,
         hid_badge_rect,
+        rf_telemetry_rect,
         banner_div_y,
         banner_rect,
         resume_btn,
@@ -655,6 +672,18 @@ fn paint_flyout(hwnd: HWND, st: &WindowState) {
             if st.model.hid_connected { pal.text } else { pal.muted_text },
             (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0,
         );
+
+        // 2b. Optional Closed-Loop RF Link Telemetry Strip
+        if let (Some(rf_r), Some(rf_line)) = (layout.rf_telemetry_rect, st.model.rf_telemetry_line.as_deref()) {
+            SelectObject(mem_dc, HGDIOBJ::from(f_small));
+            draw_text(
+                mem_dc,
+                rf_line,
+                rf_r,
+                pal.muted_text,
+                (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0,
+            );
+        }
 
         // 3. Optional Contextual Auto-Pause Banner (dark-slate info strip + Resume Play button)
         if let (Some(div_y), Some(br), Some(rb)) = (layout.banner_div_y, layout.banner_rect, layout.resume_btn) {
