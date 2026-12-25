@@ -570,7 +570,7 @@ fn run(command: &Command) -> (u8, Value) {
     }
 }
 
-/// Dispatches a strictly validated 4-verb [`win_sys::driver_broker::BrokerRequest`]
+/// Dispatches a strictly validated 6-verb [`win_sys::driver_broker::BrokerRequest`]
 /// directly inside the minimal privileged broker process. Zero audio codecs,
 /// zero BTstack code, and zero network stack live in this binary.
 fn dispatch_broker_request(req: win_sys::driver_broker::BrokerRequest) -> win_sys::driver_broker::BrokerResponse {
@@ -638,9 +638,190 @@ fn dispatch_broker_request(req: win_sys::driver_broker::BrokerRequest) -> win_sy
                 ),
             }
         }
+        BrokerRequest::GuardBtAudioProfiles { mac, disable } => guard_bt_audio_profiles(&mac, disable),
+        BrokerRequest::ManageVirtualAudioEndpoint { action } => manage_virtual_audio_endpoint(action),
     };
     result["exit_code"] = json!(code);
     BrokerResponse { exit_code: code, result }
+}
+
+/// Strictly MAC-scoped `BTHENUM` audio/AVRCP/HFP profile quarantine handler
+/// executed inside `BlueCasterDriverBroker` for Medium-Integrity clients.
+fn guard_bt_audio_profiles(mac: &str, disable: bool) -> (u8, Value) {
+    if !win_sys::elevation::is_elevated() {
+        return (exit::NOT_ELEVATED, error_json("not_elevated", "guard-bt-audio-profiles needs administrator rights"));
+    }
+    let outcome = win_sys::bt_profile_guard::set_device_audio_profiles_disabled(mac, disable);
+    (
+        exit::OK,
+        json!({
+            "ok": true,
+            "command": "guard-bt-audio-profiles",
+            "disable": disable,
+            "matched": outcome.matched,
+            "changed": outcome.changed,
+            "failed": outcome.failed,
+        }),
+    )
+}
+
+/// Strictly hardware-verified `VBAudioVACWDM` virtual cable management executed
+/// inside `BlueCasterDriverBroker` for Medium-Integrity clients. Never accepts
+/// arbitrary endpoint IDs and never modifies physical speakers or microphones.
+fn manage_virtual_audio_endpoint(action: win_sys::driver_broker::VirtualAudioAction) -> (u8, Value) {
+    use win_sys::audio_policy;
+    use win_sys::driver_broker::VirtualAudioAction;
+
+    if !win_sys::elevation::is_elevated() {
+        return (
+            exit::NOT_ELEVATED,
+            error_json("not_elevated", "manage-virtual-audio-endpoint needs administrator rights"),
+        );
+    }
+    let Ok(_com) = audio_policy::ComApartment::init_mta() else {
+        return (exit::FAILED, error_json("com_init", "failed to initialize COM MTA"));
+    };
+    let endpoints = match audio_policy::all_render_endpoints() {
+        Ok(e) => e,
+        Err(e) => return (exit::FAILED, error_json("audio_enum", &format!("EnumAudioEndpoints failed: {e}"))),
+    };
+
+    let hide_inferior = |eps: &[audio_policy::RenderEndpointSummary]| -> usize {
+        let mut hidden = 0usize;
+        for ep in eps {
+            if ep.active
+                && audio_policy::is_vbaudio_inferior_cable_input_hardware(&ep.id)
+                && audio_policy::set_endpoint_visibility(&ep.id, false).is_ok()
+            {
+                hidden += 1;
+            }
+        }
+        hidden
+    };
+
+    let find_16ch = |eps: &[audio_policy::RenderEndpointSummary]| -> Option<audio_policy::RenderEndpointSummary> {
+        eps.iter()
+            .find(|e| e.active && audio_policy::is_vbaudio_16ch_hardware(&e.id))
+            .or_else(|| eps.iter().find(|e| audio_policy::is_vbaudio_16ch_hardware(&e.id)))
+            .cloned()
+    };
+
+    match action {
+        VirtualAudioAction::HideInferiorCableInput {} => {
+            let hidden = hide_inferior(&endpoints);
+            (
+                exit::OK,
+                json!({
+                    "ok": true,
+                    "command": "manage-virtual-audio-endpoint",
+                    "action": "hide_inferior_cable_input",
+                    "hidden_count": hidden,
+                }),
+            )
+        }
+        VirtualAudioAction::ActivateCable16ch { headphone_name } => {
+            let _ = hide_inferior(&endpoints);
+            let Some(ep) = find_16ch(&endpoints) else {
+                return (
+                    exit::NO_DEVICE,
+                    error_json("no_virtual_endpoint", "hardware-verified VBAudioVACWDM 16ch endpoint not found"),
+                );
+            };
+            let target_desc = headphone_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(audio_policy::STANDBY_VIRTUAL_ENDPOINT_NAME);
+            let expected_full = audio_policy::format_dynamic_endpoint_name(target_desc);
+            let already_named = ep.name == expected_full
+                && ep.short_name.as_deref() == Some(target_desc)
+                && ep.adapter_name.as_deref() == Some(audio_policy::VIRTUAL_ADAPTER_BRAND);
+
+            if !ep.active {
+                if !already_named {
+                    let _ = audio_policy::set_endpoint_friendly_name(
+                        &ep.id,
+                        target_desc,
+                        audio_policy::VIRTUAL_ADAPTER_BRAND,
+                    );
+                }
+                if let Err(e) = audio_policy::set_endpoint_visibility(&ep.id, true) {
+                    return (
+                        exit::FAILED,
+                        error_json("visibility_failed", &format!("SetEndpointVisibility(true) failed: {e}")),
+                    );
+                }
+                let _ =
+                    audio_policy::set_endpoint_friendly_name(&ep.id, target_desc, audio_policy::VIRTUAL_ADAPTER_BRAND);
+            } else if !already_named {
+                let _ =
+                    audio_policy::set_endpoint_friendly_name(&ep.id, target_desc, audio_policy::VIRTUAL_ADAPTER_BRAND);
+            }
+
+            let audit = audio_policy::audio_hygiene_audit(Some(&ep.id));
+            if audit.virtual_24bit_48khz_stereo != Some(true) {
+                let _ = audio_policy::set_device_stereo_24bit_48khz(&ep.id);
+            }
+            if audit.vb_cable_sr != Some(audio_policy::VB_CABLE_TARGET_SR)
+                || audit.vb_cable_latency_samples != Some(audio_policy::VB_CABLE_TARGET_LATENCY_SAMPLES)
+            {
+                let _ = audio_policy::configure_vb_cable_low_latency();
+            }
+            let hifi_ok = audit.virtual_exclusive_allowed == Some(true)
+                && audit.virtual_exclusive_priority == Some(true)
+                && audit.virtual_sysfx_disabled == Some(true);
+            if !hifi_ok {
+                let _ = audio_policy::configure_endpoint_hifi_policy(&ep.id, true);
+                if let Ok(Some(cap_id)) = audio_policy::paired_capture_endpoint(&ep.id) {
+                    let _ = audio_policy::set_device_stereo_24bit_48khz(&cap_id);
+                    let _ = audio_policy::configure_endpoint_hifi_policy(&cap_id, false);
+                }
+            }
+            if !ep.active
+                && audio_policy::all_render_endpoints()
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|e| e.id == ep.id))
+                    .is_some_and(|e| !e.active)
+            {
+                let _ = audio_policy::set_endpoint_visibility(&ep.id, true);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            (
+                exit::OK,
+                json!({
+                    "ok": true,
+                    "command": "manage-virtual-audio-endpoint",
+                    "action": "activate_cable_16ch",
+                    "endpoint_id": ep.id,
+                    "friendly_name": expected_full,
+                }),
+            )
+        }
+        VirtualAudioAction::DeactivateCable16chForIdle {} => {
+            let hidden_inputs = hide_inferior(&endpoints);
+            let mut hid_16ch = false;
+            if let Some(ep) = find_16ch(&endpoints) {
+                let _ = audio_policy::set_endpoint_friendly_name(
+                    &ep.id,
+                    audio_policy::STANDBY_VIRTUAL_ENDPOINT_NAME,
+                    audio_policy::VIRTUAL_ADAPTER_BRAND,
+                );
+                if ep.active {
+                    hid_16ch = audio_policy::set_endpoint_visibility(&ep.id, false).is_ok();
+                }
+            }
+            (
+                exit::OK,
+                json!({
+                    "ok": true,
+                    "command": "manage-virtual-audio-endpoint",
+                    "action": "deactivate_cable_16ch_for_idle",
+                    "hidden_inputs": hidden_inputs,
+                    "hid_16ch": hid_16ch,
+                }),
+            )
+        }
+    }
 }
 
 /// Runs `BlueCasterDriverBroker` as a Windows `LocalSystem` SCM service.
@@ -674,7 +855,7 @@ fn run_broker_service() -> (u8, Value) {
                 return 1;
             }
         };
-        tracing::info!("broker-service: listening on {BROKER_PIPE_NAME} (4-verb allowlist active)");
+        tracing::info!("broker-service: listening on {BROKER_PIPE_NAME} (6-verb allowlist active)");
         ctx.running();
         while let Some(ctrl) = ctx.next_control() {
             if matches!(ctrl, Control::Stop | Control::Shutdown) {

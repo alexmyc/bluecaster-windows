@@ -379,6 +379,27 @@ pub fn pick_non_virtual_fallback_render_device(exclude_id: Option<&str>) -> Opti
     pick_non_virtual_fallback_id(&devices, exclude_id)
 }
 
+/// Attempts a privileged virtual-audio lifecycle action via
+/// `BlueCasterDriverBroker` when running at Medium Integrity (`!is_elevated()`).
+/// Returns `true` when the broker handled the action cleanly (`exit_code == 0`).
+fn try_broker_virtual_audio(action: win_sys::driver_broker::VirtualAudioAction) -> bool {
+    if cfg!(test) || win_sys::elevation::is_elevated() {
+        return false;
+    }
+    let req = win_sys::driver_broker::BrokerRequest::ManageVirtualAudioEndpoint { action };
+    match win_sys::driver_broker::BrokerClient::call_service(&req) {
+        Ok(resp) if resp.exit_code == 0 => true,
+        Ok(resp) => {
+            tracing::debug!("virtual audio broker returned exit {}: {}", resp.exit_code, resp.result);
+            false
+        }
+        Err(e) => {
+            tracing::debug!("virtual audio broker unavailable ({e}); trying local Core Audio call");
+            false
+        }
+    }
+}
+
 /// Permanently hides every `CABLE Input (VB-Audio Virtual Cable)` render
 /// endpoint via `IPolicyConfig::SetEndpointVisibility(id, FALSE)`. If `CABLE
 /// Input` happens to be Windows' current default output, switches default back
@@ -389,22 +410,36 @@ pub fn ensure_inferior_cable_input_hidden() -> Vec<String> {
         return Vec::new();
     };
     let mut matched = Vec::new();
+    let mut any_active = false;
     for ep in endpoints
         .into_iter()
         .filter(|e| is_inferior_vb_cable_input(&e.name, e.short_name.as_deref(), e.adapter_name.as_deref()))
     {
         matched.push(ep.id.clone());
         if ep.active {
+            any_active = true;
             if default_render_device().as_deref() == Some(ep.id.as_str())
                 && let Some(real_id) = pick_non_virtual_fallback_render_device(Some(&ep.id))
             {
                 let _ = set_default_render_device(&real_id);
+            }
+            if !win_sys::elevation::is_elevated() {
+                continue;
             }
             match set_endpoint_visibility(&ep.id, false) {
                 Ok(()) => {
                     tracing::info!("virtual audio: permanently hid inferior endpoint \"{}\" ({})", ep.name, ep.id)
                 }
                 Err(e) => tracing::warn!("virtual audio: could not hide inferior endpoint \"{}\": {e}", ep.name),
+            }
+        }
+    }
+    if any_active && !win_sys::elevation::is_elevated() {
+        if try_broker_virtual_audio(win_sys::driver_broker::VirtualAudioAction::HideInferiorCableInput {}) {
+            tracing::info!("virtual audio: permanently hid inferior CABLE Input via driver broker");
+        } else {
+            for id in &matched {
+                let _ = set_endpoint_visibility(id, false);
             }
         }
     }
@@ -425,6 +460,22 @@ pub fn ensure_inferior_cable_input_hidden() -> Vec<String> {
 pub fn activate_vb_cable_16ch(id: &str, headphone_name: Option<&str>) -> Result<(), CaptureError> {
     let target_desc = headphone_name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(STANDBY_VIRTUAL_ENDPOINT_NAME);
     let expected_full_name = format_dynamic_endpoint_name(target_desc);
+
+    // Medium-Integrity path: delegate privileged MMDevice rename, visibility,
+    // format, Disable_SysFx, and VB-CABLE registry updates to LocalSystem
+    // `BlueCasterDriverBroker` (strictly scoped to hardware-verified VBAudioVACWDM).
+    if !win_sys::elevation::is_elevated()
+        && try_broker_virtual_audio(win_sys::driver_broker::VirtualAudioAction::ActivateCable16ch {
+            headphone_name: headphone_name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        })
+    {
+        if let Ok(vol) = EndpointVolume::open(Some(id))
+            && vol.muted().unwrap_or(false)
+        {
+            let _ = vol.set_muted(false);
+        }
+        return Ok(());
+    }
 
     // Single endpoint inventory pass: check whether CABLE Input is active and
     // whether CABLE In 16ch is already Active with the desired friendly name.
@@ -577,6 +628,14 @@ pub fn deactivate_vb_cable_16ch_for_idle(preferred_restore_id: Option<&str>) {
         }
     }
     // Restore clean standby friendly name before hiding so Sound Control Panel never shows stale headphone branding.
+    // Medium-Integrity path: after restoring per-session default playback above,
+    // delegate HKLM friendly-name reset & visibility hiding to LocalSystem broker.
+    if !win_sys::elevation::is_elevated()
+        && try_broker_virtual_audio(win_sys::driver_broker::VirtualAudioAction::DeactivateCable16chForIdle {})
+    {
+        tracing::info!("virtual audio: reset & hid \"{}\" while idle via driver broker", ep.name);
+        return;
+    }
     let _ = set_endpoint_friendly_name(&ep.id, STANDBY_VIRTUAL_ENDPOINT_NAME, VIRTUAL_ADAPTER_BRAND);
     if ep.active {
         match set_endpoint_visibility(&ep.id, false) {

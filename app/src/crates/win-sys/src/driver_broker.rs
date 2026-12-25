@@ -6,11 +6,13 @@
 //! (`bluecaster-driver.exe broker-service` running as `NT AUTHORITY\LocalSystem`).
 //!
 //! ## Security Properties
-//! 1. **Strict 4-Verb Typed Allowlist (`#[serde(deny_unknown_fields)]`):**
-//!    Only `AssignWinUsb`, `RestoreNative`, `RecoverDirtyJournal`, and
-//!    `ExportKeysToCallerPipe` exist in the wire schema. Arbitrary commands,
-//!    executable paths, shell invocations, or non-USB PnP targets are rejected
-//!    before touching SetupAPI.
+//! 1. **Strict 6-Verb Typed Allowlist (`#[serde(deny_unknown_fields)]`):**
+//!    Only `AssignWinUsb`, `RestoreNative`, `RecoverDirtyJournal`,
+//!    `ExportKeysToCallerPipe`, `GuardBtAudioProfiles`, and
+//!    `ManageVirtualAudioEndpoint` exist in the wire schema. Arbitrary
+//!    commands, executable paths, shell invocations, arbitrary audio endpoint
+//!    IDs, or non-USB PnP targets are rejected before touching SetupAPI or
+//!    Windows Core Audio.
 //! 2. **Kernel-Verified Caller Identity (`GetNamedPipeClientProcessId` +
 //!    `ImpersonateNamedPipeClient` + `OpenThreadToken`):** Rejects Low-Integrity
 //!    / AppContainer sandboxes and unprivileged Session-0 callers.
@@ -59,7 +61,7 @@ pub const BROKER_SERVICE_NAME: &str = "BlueCasterDriverBroker";
 /// Display name shown in `services.msc`.
 pub const BROKER_SERVICE_DISPLAY: &str = "BlueCaster Privileged Driver Broker";
 /// Service description shown in `services.msc`.
-pub const BROKER_SERVICE_DESCRIPTION: &str = "Minimal LocalSystem PnP broker allowing Medium-Integrity BlueCaster to switch and restore USB Bluetooth drivers (WinUSB <-> native) via a strict 4-verb allowlist.";
+pub const BROKER_SERVICE_DESCRIPTION: &str = "Minimal LocalSystem PnP & virtual-audio broker allowing Medium-Integrity BlueCaster to switch/restore USB Bluetooth drivers, guard BTHENUM audio profiles, and manage the VB-CABLE virtual endpoint via a strict 6-verb allowlist.";
 
 /// Canonical local-only named pipe served by `BlueCasterDriverBroker`.
 pub const BROKER_PIPE_NAME: &str = r"\\.\pipe\BlueCaster-DriverBroker-v1";
@@ -75,7 +77,30 @@ const BROKER_PIPE_BUF_BYTES: u32 = 64 * 1024;
 /// pipe instances). Matches `win_sys::pipe_peer::CLIENT_ACCESS`.
 const CLIENT_ACCESS: u32 = 0x0012_019B;
 
-/// Strict 4-verb typed RPC allowlist accepted by `BlueCasterDriverBroker`.
+/// Strictly scoped virtual playback endpoint operations accepted by
+/// `BlueCasterDriverBroker`. The broker NEVER accepts arbitrary audio endpoint
+/// IDs from clients — it verifies immutable `VBAudioVACWDM` hardware properties
+/// inside `LocalSystem` so physical speakers and wired earphones can never be
+/// modified or hidden.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum VirtualAudioAction {
+    /// Permanently hide VB-CABLE's inferior `CABLE Input` endpoint only.
+    HideInferiorCableInput {},
+    /// Dynamically rename (`<headphone_name> (Bluetooth Hi-Fi)`), unhide,
+    /// enforce 2-ch 24-bit 48000 Hz stereo, Exclusive Mode + Priority,
+    /// `Disable_SysFx = 1`, and VB-CABLE 48000 Hz / 2048-sample latency
+    /// strictly on the hardware-verified `VBAudioVACWDM` 16ch endpoint.
+    ActivateCable16ch {
+        #[serde(default)]
+        headphone_name: Option<String>,
+    },
+    /// Reset friendly name back to `Bluetooth Hi-Fi Headphones`, hide
+    /// `CABLE In 16ch`, and keep inferior `CABLE Input` hidden.
+    DeactivateCable16chForIdle {},
+}
+
+/// Strict 6-verb typed RPC allowlist accepted by `BlueCasterDriverBroker`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verb", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrokerRequest {
@@ -125,6 +150,17 @@ pub enum BrokerRequest {
     /// (`win_sys::secret_pipe`). Never writes plaintext keys to disk or returns
     /// key material inside the broker response envelope.
     ExportKeysToCallerPipe { radio_address: String, out_pipe: String },
+    /// Temporarily disable (`disable = true`) or re-enable (`disable = false`)
+    /// ONLY the 4 hardcoded Windows `BTHENUM` Classic audio/AVRCP/HFP service
+    /// profiles (`110B`, `110C`, `110E`, `111E`) for the validated Bluetooth
+    /// MAC address (prevents delayed post-`Disconnect` Windows reconnection
+    /// probes from glitching 1-device-mode phone playback while preserving
+    /// `BTHLE` mice and `DEV_<MAC>` pairing).
+    GuardBtAudioProfiles { mac: String, disable: bool },
+    /// Execute a hardware-verified `VBAudioVACWDM` virtual audio endpoint
+    /// lifecycle action (`HideInferiorCableInput`, `ActivateCable16ch`, or
+    /// `DeactivateCable16chForIdle`) without exposing arbitrary endpoint IDs.
+    ManageVirtualAudioEndpoint { action: VirtualAudioAction },
 }
 
 /// Structured RPC response returned by the driver broker.
@@ -166,6 +202,22 @@ fn is_valid_mac_address(s: &str) -> bool {
     parts.len() == 6 && parts.iter().all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+fn is_valid_mac_or_hex(s: &str) -> bool {
+    is_valid_mac_address(s) || (s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn validate_optional_headphone_name(opt: Option<&str>) -> Result<(), String> {
+    let Some(name) = opt else { return Ok(()) };
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 80 {
+        return Err(format!("headphone_name length invalid ({})", trimmed.len()));
+    }
+    if trimmed.chars().any(|c| c.is_control() || matches!(c, '\\' | '/' | '<' | '>' | '"' | '|')) {
+        return Err("headphone_name contains disallowed control or path characters".into());
+    }
+    Ok(())
+}
+
 fn is_valid_oem_inf(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.len() <= 32
@@ -183,6 +235,8 @@ impl BrokerRequest {
             Self::RestoreNative { .. } => "restore_native",
             Self::RecoverDirtyJournal { .. } => "recover_dirty_journal",
             Self::ExportKeysToCallerPipe { .. } => "export_keys_to_caller_pipe",
+            Self::GuardBtAudioProfiles { .. } => "guard_bt_audio_profiles",
+            Self::ManageVirtualAudioEndpoint { .. } => "manage_virtual_audio_endpoint",
         }
     }
 
@@ -230,6 +284,18 @@ impl BrokerRequest {
                 }
                 if !is_valid_pipe_name(out_pipe) {
                     return Err("out_pipe must target a valid BluetoothHiFi secret pipe".into());
+                }
+                Ok(())
+            }
+            Self::GuardBtAudioProfiles { mac, .. } => {
+                if !is_valid_mac_or_hex(mac) {
+                    return Err("invalid Bluetooth MAC format for BTHENUM audio profile guard".into());
+                }
+                Ok(())
+            }
+            Self::ManageVirtualAudioEndpoint { action } => {
+                if let VirtualAudioAction::ActivateCable16ch { headphone_name } = action {
+                    validate_optional_headphone_name(headphone_name.as_deref())?;
                 }
                 Ok(())
             }
@@ -669,6 +735,33 @@ mod tests {
             out_pipe: r"\\.\pipe\BluetoothHiFi-Out-1234-abcdef0123456789".into(),
         };
         assert!(export.validate().is_ok());
+
+        let guard_bt = BrokerRequest::GuardBtAudioProfiles { mac: "AA:BB:CC:DD:EE:FF".into(), disable: true };
+        assert!(guard_bt.validate().is_ok());
+        let guard_bt_hex = BrokerRequest::GuardBtAudioProfiles { mac: "AABBCCDDEEFF".into(), disable: false };
+        assert!(guard_bt_hex.validate().is_ok());
+        assert!(BrokerRequest::GuardBtAudioProfiles { mac: "BTHENUM\\*".into(), disable: true }.validate().is_err());
+
+        let va_hide =
+            BrokerRequest::ManageVirtualAudioEndpoint { action: VirtualAudioAction::HideInferiorCableInput {} };
+        assert!(va_hide.validate().is_ok());
+        let va_act = BrokerRequest::ManageVirtualAudioEndpoint {
+            action: VirtualAudioAction::ActivateCable16ch { headphone_name: Some("Test Headphone A".into()) },
+        };
+        assert!(va_act.validate().is_ok());
+        let va_deact =
+            BrokerRequest::ManageVirtualAudioEndpoint { action: VirtualAudioAction::DeactivateCable16chForIdle {} };
+        assert!(va_deact.validate().is_ok());
+        // Control chars, path separators, or oversized names in ActivateCable16ch must be rejected
+        for bad_name in [r"..\evil", "bad\nname", "", &"A".repeat(81)] {
+            let req = BrokerRequest::ManageVirtualAudioEndpoint {
+                action: VirtualAudioAction::ActivateCable16ch { headphone_name: Some(bad_name.into()) },
+            };
+            assert!(req.validate().is_err(), "expected rejection for headphone_name={bad_name:?}");
+        }
+        // Arbitrary client-supplied endpoint IDs must be rejected by serde deny_unknown_fields
+        let smuggled_ep = br#"{"verb":"manage_virtual_audio_endpoint","action":{"action":"deactivate_cable16ch_for_idle","endpoint_id":"{speakers}"}}"#;
+        assert!(serde_json::from_slice::<BrokerRequest>(smuggled_ep).is_err());
 
         // Non-USB / traversal / malformed instance IDs are rejected.
         for bad_id in

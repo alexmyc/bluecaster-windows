@@ -5,7 +5,7 @@
     Medium-Integrity privilege separation:
       - ACL-hardened %ProgramFiles%\BlueCaster\ binaries
       - AtStartup SYSTEM Boot Recovery task
-      - Minimal LocalSystem BlueCasterDriverBroker SCM service (4-verb IPC)
+      - Minimal LocalSystem BlueCasterDriverBroker SCM service (6-verb IPC)
       - Unprivileged Medium-Integrity (RunLevel Limited) logon tray task
 .DESCRIPTION
     Enforces a strict atomic installation order so logon auto-start is NEVER
@@ -24,8 +24,10 @@
       4. Registers and starts the minimal "BlueCasterDriverBroker" SCM service
          (NT AUTHORITY\LocalSystem, Auto-Start) executing
          %ProgramFiles%\BlueCaster\bluecaster-driver.exe broker-service.
-         Exposes a strict 4-verb allowlist over an SDDL-protected local named
-         pipe with zero audio codecs, zero BTstack code, and zero network stack.
+         Exposes a strict 6-verb allowlist over an SDDL-protected local named
+         pipe (driver switch/restore/journal recovery/key export + MAC-scoped
+         BTHENUM audio guard + hardware-verified VB-CABLE endpoint lifecycle)
+         with zero audio codecs, zero BTstack code, and zero network stack.
       5. Only after Boot Recovery and Driver Broker verification succeed,
          removes legacy HKCU Run startup entries (logging each removed entry)
          and registers interactive "Bluetooth Hi-Fi Auto-Start" (AtLogOn,
@@ -60,7 +62,7 @@ $TaskName           = "Bluetooth Hi-Fi Auto-Start"
 $BootRecoveryTask   = "Bluetooth Hi-Fi Boot Recovery"
 $BrokerServiceName  = "BlueCasterDriverBroker"
 $BrokerDisplayName  = "BlueCaster Privileged Driver Broker"
-$BrokerDescription  = "Minimal LocalSystem PnP broker allowing Medium-Integrity BlueCaster to switch and restore USB Bluetooth drivers (WinUSB <-> native) via a strict 4-verb allowlist."
+$BrokerDescription  = "Minimal LocalSystem PnP & virtual-audio broker allowing Medium-Integrity BlueCaster to switch/restore USB Bluetooth drivers, guard BTHENUM audio profiles, and manage the VB-CABLE virtual endpoint via a strict 6-verb allowlist."
 $Workspace          = Split-Path -Parent $PSScriptRoot
 $CoreExe            = Join-Path $Workspace "target\release\bluecaster-core.exe"
 $DriverExe          = Join-Path $Workspace "target\release\bluecaster-driver.exe"
@@ -484,7 +486,7 @@ if ($existingBroker) {
 Start-Service -Name $BrokerServiceName -ErrorAction Stop
 $brokerRef = Get-Service -Name $BrokerServiceName -ErrorAction Stop
 $brokerRef.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, (New-TimeSpan -Seconds 15))
-Write-Host "[OK] Started minimal LocalSystem SCM service '$BrokerServiceName' (strict 4-verb IPC allowlist)." -ForegroundColor Green
+Write-Host "[OK] Started minimal LocalSystem SCM service '$BrokerServiceName' (strict 6-verb IPC allowlist)." -ForegroundColor Green
 
 # === PHASE 5 (ONLY AFTER RECOVERY + BROKER VERIFIED): Register Medium-Integrity Auto-Start ===
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"

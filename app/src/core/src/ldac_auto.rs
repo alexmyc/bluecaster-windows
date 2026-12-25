@@ -603,18 +603,22 @@ impl LdacConfig {
             target.preferred_codec.clone()
         };
         p.quality = if p.codec.eq_ignore_ascii_case("ldac") { self.audio.ldac_quality.clone() } else { "hq".into() };
-        // Fixed deterministic LDAC 990 (no ABR oscillation); AAC uses VBR 5;
-        // SBC-XQ starts at the 4-frame / 2-DH5 MTU-660 sweet spot: bitpool 38
+        // Fixed deterministic LDAC 990 (no ABR oscillation); AAC defaults to iOS-grade
+        // VBR 5 unless explicitly forced to CBR (`preferred_codec == "aac" && !adaptive_bitrate`);
+        // SBC-XQ ALWAYS carries the 4-frame / 2-DH5 MTU-660 sweet spot — bitpool 38
         // (164 B/frame -> 4 frames = 657/659 B media = 673/679 B 2-DH5, 492 kbps,
         // 93.75 pkt/s — 25% fewer RF packets/sec than bp 43's 125 pkt/s 3-frame
-        // cliff, eliminating first-3-second jitter underruns on Marshall Emberton II)
-        // with adaptive bitpool floor 33 (432 kbps) for heavy 2.4 GHz contention.
+        // cliff, eliminating first-3-second jitter underruns on SBC-only speakers)
+        // with adaptive bitpool floor 33 (432 kbps) — even when reached via smart
+        // `LDAC -> AAC -> SBC-XQ` fallback (`preferred_codec == "ldac"`).
+        p.sbcxq_bitpool = 38;
+        p.sbcxq_min_bitpool = 33;
         if p.codec.eq_ignore_ascii_case("sbcxq") {
             p.abr = true;
-            p.sbcxq_bitpool = 38;
-            p.sbcxq_min_bitpool = 33;
+        } else if p.codec.eq_ignore_ascii_case("aac") {
+            p.abr = !(self.audio.preferred_codec.eq_ignore_ascii_case("aac") && !self.audio.adaptive_bitrate);
         } else {
-            p.abr = p.codec.eq_ignore_ascii_case("aac") && self.audio.adaptive_bitrate;
+            p.abr = false;
         }
         p.sample_rate = self.audio.preferred_rate_hz;
         p.bit_depth = self.audio.bit_depth;
@@ -865,6 +869,28 @@ fn save_quarantined_macs(data_dir: &Path, macs: &BTreeSet<String>) {
     }
 }
 
+/// Applies `BTHENUM` audio-profile quarantine/unquarantine directly when
+/// running elevated, or via the strictly MAC-scoped `GuardBtAudioProfiles`
+/// verb on `BlueCasterDriverBroker` when running at Medium Integrity.
+fn apply_bt_profile_quarantine(mac_hex: &str, disable: bool) {
+    if !cfg!(test) && !win_sys::elevation::is_elevated() {
+        let req = win_sys::driver_broker::BrokerRequest::GuardBtAudioProfiles { mac: mac_hex.to_string(), disable };
+        match win_sys::driver_broker::BrokerClient::call_service(&req) {
+            Ok(resp) if resp.exit_code == 0 => {
+                tracing::info!("bt_profile_guard: broker applied disable={disable} cleanly");
+                return;
+            }
+            Ok(resp) => {
+                tracing::warn!("bt_profile_guard: broker returned exit {}: {}", resp.exit_code, resp.result);
+            }
+            Err(e) => {
+                tracing::debug!("bt_profile_guard: driver broker unavailable ({e}); trying local call");
+            }
+        }
+    }
+    let _ = win_sys::bt_profile_guard::set_device_audio_profiles_disabled(mac_hex, disable);
+}
+
 /// Temporarily disables Windows' native `BTHENUM` audio / AVRCP / HFP profiles
 /// (`110B`, `110C`, `110E`, `111E`) for ONLY the just-disconnected target `mac`
 /// right before `bluecaster-driver restore` reloads `BTHUSB`.
@@ -877,7 +903,7 @@ pub fn quarantine_native_bt_profiles(data_dir: &Path, mac: &str) {
     let Some(mac_hex) = win_sys::bt_profile_guard::normalize_mac_hex(mac) else {
         return;
     };
-    let _ = win_sys::bt_profile_guard::set_device_audio_profiles_disabled(&mac_hex, true);
+    apply_bt_profile_quarantine(&mac_hex, true);
     let mut set = load_quarantined_macs(data_dir);
     set.insert(mac_hex);
     save_quarantined_macs(data_dir, &set);
@@ -894,7 +920,7 @@ pub fn unquarantine_native_bt_profiles(data_dir: &Path, mac: &str) {
     if !set.remove(&mac_hex) {
         return;
     }
-    let _ = win_sys::bt_profile_guard::set_device_audio_profiles_disabled(&mac_hex, false);
+    apply_bt_profile_quarantine(&mac_hex, false);
     save_quarantined_macs(data_dir, &set);
 }
 
@@ -916,7 +942,7 @@ pub fn unquarantine_all_native_bt_profiles(data_dir: &Path) {
         return;
     }
     for mac_hex in &set {
-        let _ = win_sys::bt_profile_guard::set_device_audio_profiles_disabled(mac_hex, false);
+        apply_bt_profile_quarantine(mac_hex, false);
     }
     save_quarantined_macs(data_dir, &BTreeSet::new());
 }
@@ -2697,5 +2723,39 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sbc_xq_fallback_preserves_bitpool_38_and_per_device_aac_vbr5_survives_global_ldac() {
+        let mut cfg = LdacConfig::default();
+        // Global audio is LDAC 990 (adaptive_bitrate = false)
+        cfg.audio.preferred_codec = "ldac".into();
+        cfg.audio.adaptive_bitrate = false;
+
+        // 1. SBC-only speaker registered with preferred_codec = "ldac" relies on smart fallback
+        //    (`ldac -> aac -> sbcxq -> sbc`): MUST still carry bitpool 38 & floor 33 so it
+        //    negotiates 492 kbps / 4-frame MTU-660 / 93.75 pkt/s instead of the 125 pkt/s cliff.
+        let sbc_speaker = test_headphone("Test SBC Speaker", "00:11:22:33:44:03", "ldac");
+        let sp = cfg.build_transparent_profile_with_virtual(&sbc_speaker, None);
+        assert_eq!(sp.codec, "ldac");
+        assert!(!sp.abr, "LDAC itself must stay strictly fixed (abr=false)");
+        assert_eq!(sp.sbcxq_bitpool, 38);
+        assert_eq!(sp.sbcxq_min_bitpool, 33);
+        let req = sp.to_request(1000).unwrap();
+        assert_eq!(req.sbcxq_bitpool, 38);
+        assert_eq!(req.sbcxq_min_bitpool, 33);
+
+        // 2. Per-device AAC VBR 5 headphone MUST stay VBR 5 even when global preset is LDAC 990
+        //    (`adaptive_bitrate = false`).
+        let aac_hp = test_headphone("Test AAC Headphone", "00:11:22:33:44:04", "aac");
+        let ap = cfg.build_transparent_profile_with_virtual(&aac_hp, None);
+        assert_eq!(ap.codec, "aac");
+        assert!(ap.abr, "per-device AAC must stay VBR 5 when global audio preset is LDAC");
+
+        // 3. Explicit global AAC CBR override (`preferred_codec == "aac" && !adaptive_bitrate`) is honored.
+        cfg.audio.preferred_codec = "aac".into();
+        cfg.audio.adaptive_bitrate = false;
+        let ap_cbr = cfg.build_transparent_profile_with_virtual(&aac_hp, None);
+        assert!(!ap_cbr.abr, "explicit AAC CBR override must disable VBR");
     }
 }

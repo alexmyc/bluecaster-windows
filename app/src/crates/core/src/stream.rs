@@ -2187,10 +2187,16 @@ fn asks(req: &StreamRequest, kind: CodecKind, remote: &RemoteCaps) -> caps::Asks
     }
 }
 
-/// SBC / SBC XQ adaptive bitpool: only when the profile asks for that codec
-/// itself with ABR on. A profile's ABR was LDAC's and LHDC V5's: Auto, or a
-/// fallback from LDAC, landing on SBC keeps today's fixed bitpool.
+/// SBC / SBC XQ adaptive bitpool: active when the profile asks for that codec
+/// itself with ABR on, OR when smart fallback lands on `SBC-XQ` with an
+/// explicitly configured anti-chop bitpool floor (`sbcxq_min_bitpool > 0`, e.g.
+/// `33..38` / `432..492 kbps` for SBC-only speakers whose profile prefers `LDAC`).
+/// Plain `SBC` fallback and unconfigured `sbcxq_min_bitpool == 0` profiles keep
+/// their fixed bitpool.
 fn sbc_abr(req: &StreamRequest, kind: CodecKind) -> bool {
+    if kind == CodecKind::SbcXq && req.sbcxq_min_bitpool > 0 {
+        return true;
+    }
     req.abr && matches!(kind, CodecKind::Sbc | CodecKind::SbcXq) && req.codec == Some(kind)
 }
 
@@ -4557,5 +4563,26 @@ mod tests {
         // LDAC and AAC remain completely untouched
         assert_eq!(effective_media_mtu(CodecKind::Ldac, 883, true), 883);
         assert_eq!(effective_media_mtu(CodecKind::Aac, 883, true), 883);
+    }
+
+    #[test]
+    fn sbc_xq_fallback_from_ldac_honors_configured_bitpool_floor() {
+        let mut p = crate::profiles::Profile {
+            device_address: "00:11:22:33:44:55".into(),
+            codec: "ldac".into(),
+            abr: false,
+            sbcxq_bitpool: 38,
+            sbcxq_min_bitpool: 33,
+            ..Default::default()
+        };
+        let req = p.to_request(1000).unwrap();
+        assert!(sbc_abr(&req, CodecKind::SbcXq), "SBC-XQ fallback with explicit floor 33 must enable anti-chop ABR");
+        assert!(!sbc_abr(&req, CodecKind::Sbc), "plain SBC fallback remains fixed");
+        assert!(!sbc_abr(&req, CodecKind::Ldac), "LDAC remains fixed");
+
+        // Unconfigured profile (sbcxq_min_bitpool == 0) keeps legacy behavior
+        p.sbcxq_min_bitpool = 0;
+        let legacy = p.to_request(1000).unwrap();
+        assert!(!sbc_abr(&legacy, CodecKind::SbcXq));
     }
 }

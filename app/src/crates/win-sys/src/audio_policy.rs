@@ -1386,6 +1386,28 @@ pub fn is_vbaudio_16ch_hardware(device_id: &str) -> bool {
     u32_property(&store, &PKEY_AudioEndpoint_FormFactor) == Some(2)
 }
 
+/// Checks via immutable MMDevice hardware properties (`VBAudioVACWDM` driver
+/// service + `EndpointFormFactor != LineLevel (2)`) whether `device_id` is
+/// VB-CABLE's inferior `CABLE Input` render endpoint (never matches `CABLE In
+/// 16ch`, `Speakers (Realtek(R) Audio)`, wired earphones, or Hi-Fi Cable).
+/// COM must be initialised on the calling thread.
+pub fn is_vbaudio_inferior_cable_input_hardware(device_id: &str) -> bool {
+    if device_id.is_empty() {
+        return false;
+    }
+    let Ok(en) = enumerator() else { return false };
+    let Ok(device) = render_device(&en, Some(device_id)) else { return false };
+    // SAFETY: plain read-only property store query on a live MMDevice.
+    let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
+        return false;
+    };
+    let service = string_property(&store, &PKEY_DEVICE_DRIVER_SERVICE).unwrap_or_default();
+    if !service.eq_ignore_ascii_case("VBAudioVACWDM") {
+        return false;
+    }
+    u32_property(&store, &PKEY_AudioEndpoint_FormFactor) != Some(2)
+}
+
 /// Writes a UTF-16 `REG_SZ` string value to HKLM `MMDevices\Audio\Render\<guid>\Properties`.
 fn write_mmdevice_reg_str(endpoint_guid: &str, value_name: &str, value: &str) -> bool {
     let subkey =

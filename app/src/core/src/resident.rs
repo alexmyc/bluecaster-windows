@@ -427,18 +427,6 @@ fn format_codec_summary(view: &TrayView, compact: bool) -> String {
         let mode = if view.abr { "VBR 5" } else { "CBR" };
         if compact {
             format!("AAC {mode} {rate}")
-        } else if upper.contains("SBC") && upper.contains("XQ") {
-            if compact {
-                if view.bitrate_kbps > 0 {
-                    format!("SBC-XQ {}k {rate}", view.bitrate_kbps)
-                } else {
-                    format!("SBC-XQ {rate}")
-                }
-            } else if view.bitrate_kbps > 0 {
-                format!("SBC-XQ · {} kbps · {}-bit / {} Hz", view.bitrate_kbps, view.bits.max(16), view.sample_rate)
-            } else {
-                format!("SBC-XQ · {}-bit / {} Hz", view.bits.max(16), view.sample_rate)
-            }
         } else if view.bitrate_kbps > 0 {
             format!("AAC {mode} · ~{} kbps · {} Hz", view.bitrate_kbps, view.sample_rate)
         } else {
