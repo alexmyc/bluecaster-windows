@@ -881,7 +881,7 @@ fn apply_bt_profile_quarantine(mac_hex: &str, disable: bool) {
                 return;
             }
             Ok(resp) => {
-                tracing::warn!("bt_profile_guard: broker returned exit {}: {}", resp.exit_code, resp.result);
+                tracing::warn!("bt_profile_guard: broker returned exit {}: {:?}", resp.exit_code, resp.result);
             }
             Err(e) => {
                 tracing::debug!("bt_profile_guard: driver broker unavailable ({e}); trying local call");

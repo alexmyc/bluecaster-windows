@@ -149,6 +149,7 @@ const USAGE: &str = "usage:
   bluecaster-driver remove-packages <instance-id> --remove-package <inf>... [--out <file> | --out-pipe <pipe>]
   bluecaster-driver windows-keys <radio-address> [--out-pipe <pipe>]
   bluecaster-driver export-windows-keys <radio-address> --data-dir <dir> [--out <file> | --out-pipe <pipe>]
+  bluecaster-driver write-windows-keys <instance-id> --keys-pipe <pipe> [--out <file> | --out-pipe <pipe>]
   bluecaster-driver remove-cable <setup> [--hifi] [--out <file> | --out-pipe <pipe>]
   bluecaster-driver broker-service
   bluecaster-driver broker-pipe [--pipe <name>]
@@ -214,6 +215,10 @@ enum Command {
     ExportWindowsKeys {
         radio: [u8; 6],
         data_dir: PathBuf,
+    },
+    WriteWindowsKeys {
+        instance_id: String,
+        keys_pipe: String,
     },
     RemoveCable {
         setup: PathBuf,
@@ -463,6 +468,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             let dir = data_dir.take().ok_or("export-windows-keys needs --data-dir <dir>")?;
             Command::ExportWindowsKeys { radio: parse_address(&a).ok_or(format!("bad address {a}"))?, data_dir: dir }
         }
+        "write-windows-keys" => {
+            let id = instance_id()?;
+            let pipe_name = keys_pipe.take().ok_or("write-windows-keys needs --keys-pipe <pipe>")?;
+            Command::WriteWindowsKeys { instance_id: id, keys_pipe: pipe_name }
+        }
         "remove-cable" => {
             let setup = positional.next().ok_or("remove-cable needs VB-Audio's setup")?;
             Command::RemoveCable { setup: PathBuf::from(setup), hifi: std::mem::take(&mut hifi) }
@@ -478,7 +488,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         return Err("--previous is for restore only".into());
     }
     if keys.is_some() || keys_pipe.is_some() {
-        return Err("--keys / --keys-pipe is for restore of one adapter only".into());
+        return Err("--keys / --keys-pipe is for restore or write-windows-keys of one adapter only".into());
     }
     if journal.is_some() {
         return Err("--journal is for assign, restore, and restore-dirty only".into());
@@ -564,6 +574,7 @@ fn run(command: &Command) -> (u8, Value) {
         Command::RemovePackages { instance_id, packages } => remove_packages(instance_id, packages),
         Command::WindowsKeys { radio } => windows_keys(radio),
         Command::ExportWindowsKeys { radio, data_dir } => export_windows_keys(radio, data_dir),
+        Command::WriteWindowsKeys { instance_id, keys_pipe } => write_windows_keys_cmd(instance_id, keys_pipe),
         Command::RemoveCable { setup, hifi } => remove_cable(setup, *hifi),
         Command::BrokerService => run_broker_service(),
         Command::BrokerPipe { pipe } => run_broker_pipe(pipe.as_deref()),
@@ -587,18 +598,38 @@ fn server_recovery_paths() -> Result<(PathBuf, PathBuf), String> {
 /// Dispatches a strictly validated 5-verb [`win_sys::driver_broker::BrokerRequest`]
 /// directly inside the minimal privileged broker process. Zero audio codecs,
 /// zero BTstack code, and zero network stack live in this binary.
+fn broker_error(
+    failed_command: Option<&str>,
+    kind: &str,
+    message: impl Into<String>,
+) -> win_sys::driver_broker::BrokerResult {
+    win_sys::driver_broker::BrokerResult::Error {
+        ok: false,
+        failed_command: failed_command.map(str::to_string),
+        error: win_sys::driver_broker::BrokerErrorDetail {
+            kind: kind.to_string(),
+            message: message.into(),
+            rollback: None,
+            step: None,
+            win32: None,
+            package: None,
+            reason: None,
+        },
+    }
+}
+
 fn dispatch_broker_request(
     caller: &win_sys::pipe_peer::ClientIdentity,
     req: win_sys::driver_broker::BrokerRequest,
 ) -> win_sys::driver_broker::BrokerResponse {
-    use win_sys::driver_broker::{BrokerRequest, BrokerResponse, verify_broker_pnp_target};
+    use win_sys::driver_broker::{BrokerRequest, BrokerResponse, BrokerResult, verify_broker_pnp_target};
     use win_sys::pipe_peer::{INTEGRITY_HIGH, SYSTEM_SID};
 
     if let Err(reason) = req.validate() {
         return BrokerResponse::rejected(&reason);
     }
 
-    let (code, mut result) = match req {
+    match req {
         BrokerRequest::AssignWinUsb {
             instance_id,
             allow_untested,
@@ -615,7 +646,11 @@ fn dispatch_broker_request(
                 Err(e) => {
                     return BrokerResponse {
                         exit_code: exit::FAILED,
-                        result: error_json("enumeration", &format!("live PnP enumeration failed: {e}")),
+                        result: broker_error(
+                            Some("assign"),
+                            "enumeration",
+                            format!("live PnP enumeration failed: {e}"),
+                        ),
                     };
                 }
             };
@@ -636,7 +671,11 @@ fn dispatch_broker_request(
                 Err(e) => {
                     return BrokerResponse {
                         exit_code: exit::FAILED,
-                        result: error_json("pin_error", &format!("invalid server adapter_pin.json: {e}")),
+                        result: broker_error(
+                            Some("assign"),
+                            "pin_error",
+                            format!("invalid server adapter_pin.json: {e}"),
+                        ),
                     };
                 }
             };
@@ -648,11 +687,24 @@ fn dispatch_broker_request(
                 trusted_pin_only: true,
             };
             match driver::assign_winusb_with_options(&instance_id, &opts) {
-                Ok(outcome) => assign_result(&instance_id, &outcome),
-                Err(e) => driver_error("assign", &e),
+                Ok(outcome) => {
+                    let on_winusb = outcome.state.kind == driver::DriverKind::WinUsb;
+                    BrokerResponse {
+                        exit_code: if on_winusb { exit::OK } else { exit::UNVERIFIED },
+                        result: BrokerResult::Assign {
+                            ok: on_winusb,
+                            already_winusb: outcome.already_winusb,
+                            class_changed: outcome.class_changed,
+                            reboot_required: outcome.reboot_required,
+                            timed_out: outcome.timed_out,
+                            state_kind: Some(outcome.state.kind.as_str().to_string()),
+                        },
+                    }
+                }
+                Err(e) => broker_driver_error("assign", &e),
             }
         }
-        BrokerRequest::RestoreNative { instance_id, keys_pipe, remove_packages } => {
+        BrokerRequest::RestoreNative { instance_id, remove_packages } => {
             let (journal_path, pin_path) = match server_recovery_paths() {
                 Ok(p) => p,
                 Err(reason) => return BrokerResponse::rejected(&reason),
@@ -662,7 +714,11 @@ fn dispatch_broker_request(
                 Err(e) => {
                     return BrokerResponse {
                         exit_code: exit::FAILED,
-                        result: error_json("journal", &format!("cannot read server driver journal: {e}")),
+                        result: broker_error(
+                            Some("restore"),
+                            "journal",
+                            format!("cannot read server driver journal: {e}"),
+                        ),
                     };
                 }
             };
@@ -671,7 +727,11 @@ fn dispatch_broker_request(
                 Err(e) => {
                     return BrokerResponse {
                         exit_code: exit::FAILED,
-                        result: error_json("enumeration", &format!("live PnP enumeration failed: {e}")),
+                        result: broker_error(
+                            Some("restore"),
+                            "enumeration",
+                            format!("live PnP enumeration failed: {e}"),
+                        ),
                     };
                 }
             };
@@ -690,68 +750,138 @@ fn dispatch_broker_request(
                 Err(e) => {
                     return BrokerResponse {
                         exit_code: exit::FAILED,
-                        result: error_json("pin_error", &format!("invalid server adapter_pin.json: {e}")),
+                        result: broker_error(
+                            Some("restore"),
+                            "pin_error",
+                            format!("invalid server adapter_pin.json: {e}"),
+                        ),
                     };
                 }
             };
-            restore_from_broker(&instance_id, keys_pipe.as_deref(), journal_path, pin, &remove_packages)
+            restore_from_broker(&instance_id, journal_path, pin, &remove_packages)
         }
         BrokerRequest::RecoverDirtyJournal { dry_run } => {
             let (journal_path, _) = match server_recovery_paths() {
                 Ok(p) => p,
                 Err(reason) => return BrokerResponse::rejected(&reason),
             };
-            restore_dirty_with_options(Some(&journal_path), dry_run, true)
+            restore_dirty_for_broker(&journal_path, dry_run)
         }
         BrokerRequest::GuardBtAudioProfiles { mac, disable } => guard_bt_audio_profiles(&mac, disable),
         BrokerRequest::ManageVirtualAudioEndpoint { action } => manage_virtual_audio_endpoint(action),
-    };
-    result["exit_code"] = json!(code);
-    BrokerResponse { exit_code: code, result }
+    }
+}
+
+fn restore_dirty_for_broker(path: &std::path::Path, dry_run: bool) -> win_sys::driver_broker::BrokerResponse {
+    use win_sys::driver_broker::{BrokerResponse, BrokerResult};
+    match driver::restore_dirty_journal_with_options(path, dry_run, true) {
+        Ok(DirtyJournalOutcome::Clean(state)) => BrokerResponse {
+            exit_code: exit::OK,
+            result: BrokerResult::RestoreDirty {
+                ok: true,
+                dirty: false,
+                dry_run: false,
+                recovered: false,
+                journal_state: state.map(|s| s.as_str().to_string()),
+                already_restored: false,
+                reboot_required: false,
+                matches_previous: None,
+                state_kind: None,
+            },
+        },
+        Ok(DirtyJournalOutcome::DirtyDryRun { state, .. }) => BrokerResponse {
+            exit_code: exit::UNVERIFIED,
+            result: BrokerResult::RestoreDirty {
+                ok: false,
+                dirty: true,
+                dry_run: true,
+                recovered: false,
+                journal_state: Some(state.as_str().to_string()),
+                already_restored: false,
+                reboot_required: false,
+                matches_previous: None,
+                state_kind: None,
+            },
+        },
+        Ok(DirtyJournalOutcome::Recovered { prior_state, outcome, .. }) => {
+            let verified = outcome
+                .state
+                .as_ref()
+                .is_some_and(|s| s.present && s.kind != driver::DriverKind::WinUsb && s.problem_code.is_none())
+                && outcome.matches_previous != Some(false);
+            BrokerResponse {
+                exit_code: if verified { exit::OK } else { exit::UNVERIFIED },
+                result: BrokerResult::RestoreDirty {
+                    ok: verified,
+                    dirty: true,
+                    dry_run: false,
+                    recovered: verified,
+                    journal_state: Some(prior_state.as_str().to_string()),
+                    already_restored: outcome.already_restored,
+                    reboot_required: outcome.reboot_required,
+                    matches_previous: outcome.matches_previous,
+                    state_kind: outcome.state.as_ref().map(|s| s.kind.as_str().to_string()),
+                },
+            }
+        }
+        Err(e) => broker_driver_error("restore-dirty", &e),
+    }
 }
 
 /// Strictly MAC-scoped `BTHENUM` audio/AVRCP/HFP profile quarantine handler
 /// executed inside `BlueCasterDriverBroker` for Medium-Integrity clients.
-fn guard_bt_audio_profiles(mac: &str, disable: bool) -> (u8, Value) {
+fn guard_bt_audio_profiles(mac: &str, disable: bool) -> win_sys::driver_broker::BrokerResponse {
+    use win_sys::driver_broker::{BrokerResponse, BrokerResult};
     if win_sys::bt_profile_guard::normalize_mac_hex(mac).is_none() {
-        return (exit::USAGE, error_json("invalid_mac", "invalid Bluetooth MAC format"));
+        return BrokerResponse {
+            exit_code: exit::USAGE,
+            result: broker_error(Some("guard-bt-audio-profiles"), "invalid_mac", "invalid Bluetooth MAC format"),
+        };
     }
     if !win_sys::elevation::is_elevated() {
-        return (exit::NOT_ELEVATED, error_json("not_elevated", "guard-bt-audio-profiles needs administrator rights"));
+        return BrokerResponse {
+            exit_code: exit::NOT_ELEVATED,
+            result: broker_error(
+                Some("guard-bt-audio-profiles"),
+                "not_elevated",
+                "guard-bt-audio-profiles needs administrator rights",
+            ),
+        };
     }
     let outcome = win_sys::bt_profile_guard::set_device_audio_profiles_disabled(mac, disable);
-    (
-        exit::OK,
-        json!({
-            "ok": true,
-            "command": "guard-bt-audio-profiles",
-            "disable": disable,
-            "matched": outcome.matched,
-            "changed": outcome.changed,
-            "failed": outcome.failed,
-        }),
-    )
+    BrokerResponse {
+        exit_code: exit::OK,
+        result: BrokerResult::GuardBtAudioProfiles { ok: true, disabled: disable, profiles_changed: outcome.changed },
+    }
 }
 
 /// Strictly hardware-verified `VBAudioVACWDM` virtual cable management executed
 /// inside `BlueCasterDriverBroker` for Medium-Integrity clients. Never accepts
 /// arbitrary endpoint IDs and never modifies physical speakers or microphones.
-fn manage_virtual_audio_endpoint(action: win_sys::driver_broker::VirtualAudioAction) -> (u8, Value) {
+fn manage_virtual_audio_endpoint(
+    action: win_sys::driver_broker::VirtualAudioAction,
+) -> win_sys::driver_broker::BrokerResponse {
     use win_sys::audio_policy;
-    use win_sys::driver_broker::VirtualAudioAction;
+    use win_sys::driver_broker::{BrokerResponse, BrokerResult, VirtualAudioAction};
+
+    let err_resp = |code: u8, kind: &str, msg: &str| BrokerResponse {
+        exit_code: code,
+        result: broker_error(Some("manage-virtual-audio-endpoint"), kind, msg),
+    };
 
     if !win_sys::elevation::is_elevated() {
-        return (
+        return err_resp(
             exit::NOT_ELEVATED,
-            error_json("not_elevated", "manage-virtual-audio-endpoint needs administrator rights"),
+            "not_elevated",
+            "manage-virtual-audio-endpoint needs administrator rights",
         );
     }
     let Ok(_com) = audio_policy::ComApartment::init_mta() else {
-        return (exit::FAILED, error_json("com_init", "failed to initialize COM MTA"));
+        return err_resp(exit::FAILED, "com_init", "failed to initialize COM MTA");
     };
     let endpoints = match audio_policy::all_render_endpoints() {
         Ok(e) => e,
-        Err(e) => return (exit::FAILED, error_json("audio_enum", &format!("EnumAudioEndpoints failed: {e}"))),
+        Err(e) => return err_resp(exit::FAILED, "audio_enum", &format!("EnumAudioEndpoints failed: {e}")),
     };
 
     let hide_inferior = |eps: &[audio_policy::RenderEndpointSummary]| -> usize {
@@ -776,23 +906,19 @@ fn manage_virtual_audio_endpoint(action: win_sys::driver_broker::VirtualAudioAct
 
     match action {
         VirtualAudioAction::HideInferiorCableInput {} => {
-            let hidden = hide_inferior(&endpoints);
-            (
-                exit::OK,
-                json!({
-                    "ok": true,
-                    "command": "manage-virtual-audio-endpoint",
-                    "action": "hide_inferior_cable_input",
-                    "hidden_count": hidden,
-                }),
-            )
+            let _hidden = hide_inferior(&endpoints);
+            BrokerResponse {
+                exit_code: exit::OK,
+                result: BrokerResult::VirtualAudio { ok: true, action: "hide_inferior_cable_input".into() },
+            }
         }
         VirtualAudioAction::ActivateCable16ch { headphone_name } => {
             let _ = hide_inferior(&endpoints);
             let Some(ep) = find_16ch(&endpoints) else {
-                return (
+                return err_resp(
                     exit::NO_DEVICE,
-                    error_json("no_virtual_endpoint", "hardware-verified VBAudioVACWDM 16ch endpoint not found"),
+                    "no_virtual_endpoint",
+                    "hardware-verified VBAudioVACWDM 16ch endpoint not found",
                 );
             };
             let target_desc = headphone_name
@@ -814,9 +940,10 @@ fn manage_virtual_audio_endpoint(action: win_sys::driver_broker::VirtualAudioAct
                     );
                 }
                 if let Err(e) = audio_policy::set_endpoint_visibility(&ep.id, true) {
-                    return (
+                    return err_resp(
                         exit::FAILED,
-                        error_json("visibility_failed", &format!("SetEndpointVisibility(true) failed: {e}")),
+                        "visibility_failed",
+                        &format!("SetEndpointVisibility(true) failed: {e}"),
                     );
                 }
                 let _ =
@@ -854,20 +981,13 @@ fn manage_virtual_audio_endpoint(action: win_sys::driver_broker::VirtualAudioAct
                 let _ = audio_policy::set_endpoint_visibility(&ep.id, true);
                 std::thread::sleep(std::time::Duration::from_millis(40));
             }
-            (
-                exit::OK,
-                json!({
-                    "ok": true,
-                    "command": "manage-virtual-audio-endpoint",
-                    "action": "activate_cable_16ch",
-                    "endpoint_id": ep.id,
-                    "friendly_name": expected_full,
-                }),
-            )
+            BrokerResponse {
+                exit_code: exit::OK,
+                result: BrokerResult::VirtualAudio { ok: true, action: "activate_cable_16ch".into() },
+            }
         }
         VirtualAudioAction::DeactivateCable16chForIdle {} => {
-            let hidden_inputs = hide_inferior(&endpoints);
-            let mut hid_16ch = false;
+            let _hidden_inputs = hide_inferior(&endpoints);
             if let Some(ep) = find_16ch(&endpoints) {
                 let _ = audio_policy::set_endpoint_friendly_name(
                     &ep.id,
@@ -875,19 +995,13 @@ fn manage_virtual_audio_endpoint(action: win_sys::driver_broker::VirtualAudioAct
                     audio_policy::VIRTUAL_ADAPTER_BRAND,
                 );
                 if ep.active {
-                    hid_16ch = audio_policy::set_endpoint_visibility(&ep.id, false).is_ok();
+                    let _ = audio_policy::set_endpoint_visibility(&ep.id, false);
                 }
             }
-            (
-                exit::OK,
-                json!({
-                    "ok": true,
-                    "command": "manage-virtual-audio-endpoint",
-                    "action": "deactivate_cable_16ch_for_idle",
-                    "hidden_inputs": hidden_inputs,
-                    "hid_16ch": hid_16ch,
-                }),
-            )
+            BrokerResponse {
+                exit_code: exit::OK,
+                result: BrokerResult::VirtualAudio { ok: true, action: "deactivate_cable_16ch_for_idle".into() },
+            }
         }
     }
 }
@@ -1576,21 +1690,91 @@ fn restore(
 }
 
 /// Privileged broker restore entry point: uses ONLY server-derived `%ProgramData%`
-/// journal/pin paths and `trusted_pin_only = true` (zero client `previous`,
-/// zero client paths).
+/// journal/pin paths and `trusted_pin_only = true` (PnP restore only; zero client
+/// `previous`, zero client paths, zero `BTHPORT\Parameters\Keys` reads or writes).
 fn restore_from_broker(
     instance_id: &str,
-    keys_pipe: Option<&str>,
     journal_path: PathBuf,
     pin: Option<AdapterPin>,
     packages: &[String],
-) -> (u8, Value) {
-    let keys_arg = match read_keys_input(None, keys_pipe) {
-        Ok(k) => k,
+) -> win_sys::driver_broker::BrokerResponse {
+    use win_sys::driver_broker::{BrokerResponse, BrokerResult};
+    let opts = RestoreOptions { journal_path: Some(journal_path), pin, trusted_pin_only: true };
+    let strict_pin = opts.pin.as_ref().is_some_and(AdapterPin::has_strict_driver_pin);
+    if !packages.is_empty()
+        && let Err(e) = driver::check_generated_packages(instance_id, packages)
+    {
+        return broker_driver_error("restore", &e);
+    }
+    let removed_code = if packages.is_empty() {
+        exit::OK
+    } else {
+        match driver::remove_generated_packages(instance_id, packages) {
+            Ok(outcome) => {
+                if outcome.packages.iter().all(|p| p.removed) {
+                    exit::OK
+                } else {
+                    exit::UNVERIFIED
+                }
+            }
+            Err(e) => return broker_driver_error("restore", &e),
+        }
+    };
+    match driver::restore_with_options(instance_id, None, &opts) {
+        Ok(outcome) => {
+            let pinned_ok = if strict_pin {
+                outcome.matches_previous == Some(true)
+            } else {
+                outcome.matches_previous != Some(false)
+            };
+            let verified = outcome
+                .state
+                .as_ref()
+                .is_some_and(|s| s.present && s.kind != driver::DriverKind::WinUsb && s.problem_code.is_none())
+                && pinned_ok;
+            let code = worse(if verified { exit::OK } else { exit::UNVERIFIED }, removed_code);
+            BrokerResponse {
+                exit_code: code,
+                result: BrokerResult::Restore {
+                    ok: verified,
+                    already_restored: outcome.already_restored,
+                    reboot_required: outcome.reboot_required,
+                    matches_previous: outcome.matches_previous,
+                    state_kind: outcome.state.as_ref().map(|s| s.kind.as_str().to_string()),
+                },
+            }
+        }
+        Err(e) => broker_driver_error("restore", &e),
+    }
+}
+
+/// Explicit UAC-only key write-back command (`runas` — NEVER exposed via
+/// `BlueCasterDriverBroker`). Reads the memory-only JSON payload over
+/// `--keys-pipe` and writes pairing keys to `HKLM\...\BTHPORT\Parameters\Keys`,
+/// returning replaced keys strictly to the interactive elevated caller (`--out` /
+/// `--out-pipe`), never over the broker pipe.
+fn write_windows_keys_cmd(instance_id: &str, keys_pipe: &str) -> (u8, Value) {
+    if !win_sys::elevation::is_elevated() {
+        return (exit::NOT_ELEVATED, error_json("not_elevated", "write-windows-keys needs administrator rights"));
+    }
+    let parsed = match read_keys_input(None, Some(keys_pipe)) {
+        Ok(Some(k)) => k,
+        Ok(None) => return (exit::USAGE, error_json("usage", "write-windows-keys needs --keys-pipe")),
         Err(e) => return e,
     };
-    let opts = RestoreOptions { journal_path: Some(journal_path), pin, trusted_pin_only: true };
-    restore_with_keys_and_options(instance_id, None, keys_arg, packages, &opts)
+    let (radio, keys) = parsed;
+    let write_res = win_sys::bt_keys::write_keys(&radio, &keys.link, &keys.le).map_err(|e| {
+        tracing::warn!("write-windows-keys: writing the keys to Windows failed: {e}");
+        e.to_string()
+    });
+    let ok = write_res.is_ok();
+    let mut result = json!({
+        "ok": ok,
+        "command": "write-windows-keys",
+        "instance_id": instance_id,
+    });
+    add_written_keys(&mut result, Some(write_res));
+    (if ok { exit::OK } else { exit::FAILED }, result)
 }
 
 type ParsedKeys = ([u8; 6], KeysToWrite);
@@ -2002,8 +2186,8 @@ fn parse_previous(arg: &str) -> Result<DriverRecord, String> {
     Ok(record.into())
 }
 
-fn driver_error(command: &str, e: &DriverError) -> (u8, Value) {
-    let (code, kind) = match e {
+fn driver_error_code_and_kind(e: &DriverError) -> (u8, &'static str) {
+    match e {
         DriverError::NotElevated => (exit::NOT_ELEVATED, "not_elevated"),
         DriverError::DeviceNotFound(_) => (exit::NO_DEVICE, "device_not_found"),
         DriverError::NotUsb(_) => (exit::NO_DEVICE, "not_usb"),
@@ -2015,7 +2199,36 @@ fn driver_error(command: &str, e: &DriverError) -> (u8, Value) {
         DriverError::BootRecoveryNotInstalled(_) => (exit::UNVERIFIED, "boot_recovery_missing"),
         DriverError::Journal(_) => (exit::FAILED, "journal"),
         DriverError::Win32 { .. } => (exit::FAILED, "win32"),
+    }
+}
+
+fn broker_driver_error(command: &str, e: &DriverError) -> win_sys::driver_broker::BrokerResponse {
+    let (code, kind) = driver_error_code_and_kind(e);
+    tracing::error!("{command}: {e}");
+    let (package, reason) = match e {
+        DriverError::PackageRefused { name, reason } => (Some(name.clone()), Some(reason.as_str().to_string())),
+        _ => (None, None),
     };
+    win_sys::driver_broker::BrokerResponse {
+        exit_code: code,
+        result: win_sys::driver_broker::BrokerResult::Error {
+            ok: false,
+            failed_command: Some(command.to_string()),
+            error: win_sys::driver_broker::BrokerErrorDetail {
+                kind: kind.to_string(),
+                message: e.to_string(),
+                rollback: e.rollback().map(|r| r.as_str().to_string()),
+                step: e.step().map(str::to_string),
+                win32: e.win32_code(),
+                package,
+                reason,
+            },
+        },
+    }
+}
+
+fn driver_error(command: &str, e: &DriverError) -> (u8, Value) {
+    let (code, kind) = driver_error_code_and_kind(e);
     tracing::error!("{command}: {e}");
     let mut v = error_json(kind, &e.to_string());
     v["command"] = json!(command);
@@ -2666,6 +2879,7 @@ mod tests {
 
     #[test]
     fn broker_command_lines_and_dispatch_reject_bad_mac() {
+        use win_sys::driver_broker::{BrokerRequest, BrokerResult};
         assert_eq!(args(&["broker-service"]).unwrap().command, Command::BrokerService);
         assert_eq!(args(&["broker-pipe"]).unwrap().command, Command::BrokerPipe { pipe: None });
         assert_eq!(
@@ -2673,6 +2887,12 @@ mod tests {
             Command::BrokerPipe { pipe: Some(r"\\.\pipe\BlueCaster-Test".into()) }
         );
         assert!(args(&["list", "--pipe", r"\\.\pipe\BlueCaster-Test"]).is_err());
+
+        assert_eq!(
+            args(&["write-windows-keys", "X", "--keys-pipe", r"\\.\pipe\BluetoothHiFi-Keys-1-1"]).unwrap().command,
+            Command::WriteWindowsKeys { instance_id: "X".into(), keys_pipe: r"\\.\pipe\BluetoothHiFi-Keys-1-1".into() }
+        );
+        assert!(args(&["write-windows-keys", "X"]).is_err());
 
         let medium_caller = win_sys::pipe_peer::ClientIdentity {
             pid: 1001,
@@ -2684,14 +2904,14 @@ mod tests {
         };
         let resp = dispatch_broker_request(
             &medium_caller,
-            win_sys::driver_broker::BrokerRequest::GuardBtAudioProfiles { mac: "not-a-mac".into(), disable: true },
+            BrokerRequest::GuardBtAudioProfiles { mac: "not-a-mac".into(), disable: true },
         );
         assert_eq!(resp.exit_code, exit::USAGE);
-        assert_eq!(resp.result["error"]["kind"], "broker_rejected");
+        assert!(matches!(resp.result, BrokerResult::Error { ref error, .. } if error.kind == "broker_rejected"));
 
         let bad_target = dispatch_broker_request(
             &medium_caller,
-            win_sys::driver_broker::BrokerRequest::AssignWinUsb {
+            BrokerRequest::AssignWinUsb {
                 instance_id: r"PCI\VEN_8086&DEV_2723\1".into(),
                 allow_untested: true,
                 allow_experimental: false,
@@ -2700,6 +2920,6 @@ mod tests {
             },
         );
         assert_eq!(bad_target.exit_code, exit::USAGE);
-        assert_eq!(bad_target.result["error"]["kind"], "broker_rejected");
+        assert!(matches!(bad_target.result, BrokerResult::Error { ref error, .. } if error.kind == "broker_rejected"));
     }
 }

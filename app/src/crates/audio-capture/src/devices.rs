@@ -390,7 +390,7 @@ fn try_broker_virtual_audio(action: win_sys::driver_broker::VirtualAudioAction) 
     match win_sys::driver_broker::BrokerClient::call_service(&req) {
         Ok(resp) if resp.exit_code == 0 => true,
         Ok(resp) => {
-            tracing::debug!("virtual audio broker returned exit {}: {}", resp.exit_code, resp.result);
+            tracing::debug!("virtual audio broker returned exit {}: {:?}", resp.exit_code, resp.result);
             false
         }
         Err(e) => {

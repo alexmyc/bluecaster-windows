@@ -6,27 +6,33 @@
 //! quarantine, and hardware-verified VB-CABLE virtual endpoint lifecycle actions
 //! (`bluecaster-driver.exe broker-service` running as `NT AUTHORITY\LocalSystem`).
 //!
-//! ## Security Properties (`v2.0.1`)
+//! ## Security Properties (`v2.0.2`)
 //! 1. **Strict 5-Verb Typed Allowlist (`#[serde(deny_unknown_fields)]`):**
 //!    Only `AssignWinUsb`, `RestoreNative`, `RecoverDirtyJournal`,
 //!    `GuardBtAudioProfiles`, and `ManageVirtualAudioEndpoint` exist in the wire
 //!    schema (`ExportKeysToCallerPipe` and all client-supplied `journal_path`,
-//!    `pin_path`, and `previous` fields are removed and strictly rejected by
-//!    `deny_unknown_fields`). `BTHPORT\Parameters\Keys` export always requires
-//!    a one-time explicit UAC-elevated (`runas`) invocation (`export-windows-keys`
-//!    / `windows-keys`) sealing keys directly into user-scoped DPAPI (`BCDPAPI1`).
-//! 2. **Server-Derived `%ProgramData%\BlueCaster\` Paths & Live PnP Verification:**
+//!    `pin_path`, `previous`, and `keys_pipe` fields are removed and strictly
+//!    rejected by `deny_unknown_fields`). Reading and writing
+//!    `BTHPORT\Parameters\Keys` always require an explicit UAC-elevated
+//!    (`runas`) invocation (`export-windows-keys` / `windows-keys` /
+//!    `write-windows-keys`), never broker IPC.
+//! 2. **Strictly Typed Non-Secret `BrokerResponse` / `BrokerResult`:**
+//!    `BrokerResponse.result` uses a closed `BrokerResult` enum decorated with
+//!    `#[serde(deny_unknown_fields)]` instead of raw `serde_json::Value`,
+//!    guaranteeing only non-secret status fields (never `replaced_keys`,
+//!    `replaced_le_keys`, `link_key`, `ltk`, or `irk`) can cross the pipe.
+//! 3. **Server-Derived `%ProgramData%\BlueCaster\` Paths & Live PnP Verification:**
 //!    The broker derives `driver_takeover_journal.json`, `adapter_pin.json`, and
 //!    `boot-recovery.log` exclusively server-side via `DriverJournal::system_recovery_dir()`
 //!    with full NTFS reparse-point rejection, re-enumerates live PnP devices to
 //!    verify genuine Bluetooth USB controllers (`GUID_DEVCLASS_BLUETOOTH` / `USB`),
 //!    and enforces fail-closed `ControllerPolicy` on Medium-Integrity callers.
-//! 3. **Installer User SID Binding & Per-Command Authorization (`authorize_command`):**
+//! 4. **Installer User SID Binding & Per-Command Authorization (`authorize_command`):**
 //!    Authorizes every broker verb individually against the installing user's SID
 //!    persisted in ACL-locked `%ProgramData%\BlueCaster\broker_allowed_sid.txt`
 //!    (falling back to the active console session user SID only when absent in
 //!    unit tests) rather than accepting arbitrary Interactive Users.
-//! 4. **Anti-Pipe-Squatting:** The server creates the first instance with
+//! 5. **Anti-Pipe-Squatting:** The server creates the first instance with
 //!    `FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_REJECT_REMOTE_CLIENTS` and a
 //!    protected SDDL DACL granting the bound installing user SID read/write only
 //!    (omitting `FILE_APPEND_DATA`). Clients verify via `GetSecurityInfo` that
@@ -40,7 +46,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
@@ -62,7 +67,6 @@ use crate::pipe_peer::{
     ADMINISTRATORS_SID, ClientIdentity, INTEGRITY_HIGH, INTEGRITY_MEDIUM, SYSTEM_SID, active_console_session,
     client_identity, server_process,
 };
-use crate::secret_pipe::is_valid_pipe_name;
 use crate::usb_adapters::UsbDevice;
 
 /// Windows SCM service name for the minimal privileged PnP driver broker.
@@ -117,10 +121,10 @@ pub enum VirtualAudioAction {
 
 /// Strict 5-verb typed RPC allowlist accepted by `BlueCasterDriverBroker`.
 ///
-/// Client-supplied `journal_path`, `pin_path`, and `previous` fields are
-/// intentionally absent (rejected by `#[serde(deny_unknown_fields)]`): the
+/// Client-supplied `journal_path`, `pin_path`, `previous`, and `keys_pipe` fields
+/// are intentionally absent (rejected by `#[serde(deny_unknown_fields)]`): the
 /// server derives `%ProgramData%\BlueCaster\` paths exclusively itself, never
-/// reads `BTHPORT\Parameters\Keys` for unprivileged callers, and never takes
+/// reads or writes `BTHPORT\Parameters\Keys` over broker IPC, and never takes
 /// filesystem paths or arbitrary endpoint IDs from the IPC client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verb", rename_all = "snake_case", deny_unknown_fields)]
@@ -140,12 +144,10 @@ pub enum BrokerRequest {
         skip_recovery_check: bool,
     },
     /// Restore a validated USB Bluetooth adapter from `WinUSB` back to its
-    /// server-recorded / pinned native Bluetooth driver (optionally consuming
-    /// keys from the caller's one-shot memory-only `--keys-pipe`).
+    /// server-recorded / pinned native Bluetooth driver (PnP restore only;
+    /// key write-back uses explicit UAC `write-windows-keys`).
     RestoreNative {
         instance_id: String,
-        #[serde(default)]
-        keys_pipe: Option<String>,
         #[serde(default)]
         remove_packages: Vec<String>,
     },
@@ -168,37 +170,136 @@ pub enum BrokerRequest {
     ManageVirtualAudioEndpoint { action: VirtualAudioAction },
 }
 
+/// Fixed-schema structured error detail returned by [`BrokerResult::Error`].
+///
+/// Strictly forbids arbitrary JSON maps (`serde_json::Value`) or key-material
+/// fields (`replaced_keys`, `replaced_le_keys`, `link_key`, `ltk`, `irk`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerErrorDetail {
+    pub kind: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub win32: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Strictly typed, non-secret status payload returned by `BlueCasterDriverBroker`.
+///
+/// Decorated with `#[serde(deny_unknown_fields)]` so no raw hex keys or
+/// Windows registry key structures (`replaced_keys`, `replaced_le_keys`,
+/// `link_key`, `ltk`, `irk`) can ever be serialized over the broker pipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BrokerResult {
+    Assign {
+        ok: bool,
+        already_winusb: bool,
+        class_changed: bool,
+        reboot_required: bool,
+        timed_out: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_kind: Option<String>,
+    },
+    Restore {
+        ok: bool,
+        already_restored: bool,
+        reboot_required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matches_previous: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_kind: Option<String>,
+    },
+    RestoreDirty {
+        ok: bool,
+        dirty: bool,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        recovered: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        journal_state: Option<String>,
+        #[serde(default)]
+        already_restored: bool,
+        #[serde(default)]
+        reboot_required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matches_previous: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_kind: Option<String>,
+    },
+    GuardBtAudioProfiles {
+        ok: bool,
+        disabled: bool,
+        profiles_changed: usize,
+    },
+    VirtualAudio {
+        ok: bool,
+        action: String,
+    },
+    Error {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_command: Option<String>,
+        error: BrokerErrorDetail,
+    },
+}
+
 /// Structured RPC response returned by the driver broker.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BrokerResponse {
     /// Matches `bluecaster-driver.exe` exit codes (`0` = OK, `1` = FAILED,
     /// `2` = USAGE/REJECTED, `3` = NOT_ELEVATED / PERMISSION_DENIED,
     /// `4` = NO_DEVICE, `5` = UNVERIFIED).
     pub exit_code: u8,
-    /// Structured JSON payload matching `bluecaster-driver.exe` output schema.
-    pub result: Value,
+    /// Strictly typed non-secret broker result payload.
+    pub result: BrokerResult,
 }
 
 impl BrokerResponse {
     pub fn rejected(reason: &str) -> Self {
         Self {
             exit_code: 2,
-            result: serde_json::json!({
-                "ok": false,
-                "error": { "kind": "broker_rejected", "message": reason },
-                "exit_code": 2,
-            }),
+            result: BrokerResult::Error {
+                ok: false,
+                failed_command: None,
+                error: BrokerErrorDetail {
+                    kind: "broker_rejected".into(),
+                    message: reason.to_string(),
+                    rollback: None,
+                    step: None,
+                    win32: None,
+                    package: None,
+                    reason: None,
+                },
+            },
         }
     }
 
     pub fn permission_denied(reason: &str) -> Self {
         Self {
             exit_code: 3,
-            result: serde_json::json!({
-                "ok": false,
-                "error": { "kind": "permission_denied", "message": reason },
-                "exit_code": 3,
-            }),
+            result: BrokerResult::Error {
+                ok: false,
+                failed_command: None,
+                error: BrokerErrorDetail {
+                    kind: "permission_denied".into(),
+                    message: reason.to_string(),
+                    rollback: None,
+                    step: None,
+                    win32: None,
+                    package: None,
+                    reason: None,
+                },
+            },
         }
     }
 }
@@ -250,13 +351,8 @@ impl BrokerRequest {
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Self::AssignWinUsb { instance_id, .. } => validate_usb_bluetooth_instance_id(instance_id),
-            Self::RestoreNative { instance_id, keys_pipe, remove_packages } => {
+            Self::RestoreNative { instance_id, remove_packages } => {
                 validate_usb_bluetooth_instance_id(instance_id)?;
-                if let Some(pipe) = keys_pipe.as_deref()
-                    && !is_valid_pipe_name(pipe)
-                {
-                    return Err("keys_pipe must target a valid BluetoothHiFi secret pipe".into());
-                }
                 if remove_packages.len() > 16 {
                     return Err("too many remove_packages entries".into());
                 }
@@ -995,7 +1091,6 @@ mod tests {
 
         let restore = BrokerRequest::RestoreNative {
             instance_id: r"USB\VID_8087&PID_0029\TEST_INSTANCE_01".into(),
-            keys_pipe: Some(r"\\.\pipe\BluetoothHiFi-Keys-1234-abcdef0123456789".into()),
             remove_packages: vec!["oem42.inf".into()],
         };
         assert!(restore.validate().is_ok());
@@ -1047,7 +1142,6 @@ mod tests {
         // Non-OEM package names are rejected.
         let bad_pkg = BrokerRequest::RestoreNative {
             instance_id: r"USB\VID_8087&PID_0029\TEST_INSTANCE_01".into(),
-            keys_pipe: None,
             remove_packages: vec![r"..\winusb.inf".into()],
         };
         assert!(bad_pkg.validate().is_err());
@@ -1064,6 +1158,94 @@ mod tests {
     fn rejects_removed_export_keys_verb_json() {
         let legacy_export = br#"{"verb":"export_keys_to_caller_pipe","radio_address":"AA:BB:CC:DD:EE:FF","out_pipe":"\\\\.\\pipe\\BluetoothHiFi-Out-1-1"}"#;
         assert!(serde_json::from_slice::<BrokerRequest>(legacy_export).is_err());
+    }
+
+    #[test]
+    fn rejects_restore_native_with_keys_pipe() {
+        for payload in [
+            br#"{"verb":"restore_native","instance_id":"USB\\VID_8087&PID_0029\\TEST01","keys_pipe":"\\\\.\\pipe\\BluetoothHiFi-Keys-1-1"}"#.as_slice(),
+            br#"{"verb":"restore_native","instance_id":"USB\\VID_8087&PID_0029\\TEST01","keys_pipe":null}"#.as_slice(),
+        ] {
+            assert!(
+                serde_json::from_slice::<BrokerRequest>(payload).is_err(),
+                "expected serde deny_unknown_fields rejection for {}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+    }
+
+    #[test]
+    fn broker_responses_never_serialize_key_material() {
+        let samples = [
+            BrokerResponse {
+                exit_code: 0,
+                result: BrokerResult::Assign {
+                    ok: true,
+                    already_winusb: false,
+                    class_changed: true,
+                    reboot_required: false,
+                    timed_out: false,
+                    state_kind: Some("winusb".into()),
+                },
+            },
+            BrokerResponse {
+                exit_code: 0,
+                result: BrokerResult::Restore {
+                    ok: true,
+                    already_restored: false,
+                    reboot_required: false,
+                    matches_previous: Some(true),
+                    state_kind: Some("bluetooth".into()),
+                },
+            },
+            BrokerResponse {
+                exit_code: 0,
+                result: BrokerResult::RestoreDirty {
+                    ok: true,
+                    dirty: true,
+                    dry_run: false,
+                    recovered: true,
+                    journal_state: Some("committed".into()),
+                    already_restored: false,
+                    reboot_required: false,
+                    matches_previous: Some(true),
+                    state_kind: Some("bluetooth".into()),
+                },
+            },
+            BrokerResponse {
+                exit_code: 0,
+                result: BrokerResult::GuardBtAudioProfiles { ok: true, disabled: true, profiles_changed: 4 },
+            },
+            BrokerResponse {
+                exit_code: 0,
+                result: BrokerResult::VirtualAudio { ok: true, action: "activate_cable_16ch".into() },
+            },
+            BrokerResponse::rejected("invalid request"),
+            BrokerResponse::permission_denied("denied"),
+        ];
+        for resp in samples {
+            let encoded = serde_json::to_string(&resp).expect("serialize typed BrokerResponse");
+            for forbidden in ["replaced_keys", "replaced_le_keys", "link_key", "\"ltk\"", "\"irk\""] {
+                assert!(!encoded.contains(forbidden), "BrokerResponse must never serialize {forbidden}: {encoded}");
+            }
+            let decoded: BrokerResponse = serde_json::from_str(&encoded).expect("round-trip BrokerResponse");
+            assert_eq!(decoded, resp);
+        }
+
+        for forged in [
+            br#"{"exit_code":0,"result":{"command":"restore","ok":true,"already_restored":false,"reboot_required":false,"replaced_keys":[]}}"#.as_slice(),
+            br#"{"exit_code":0,"result":{"command":"restore","ok":true,"already_restored":false,"reboot_required":false,"replaced_le_keys":[]}}"#.as_slice(),
+            br#"{"exit_code":0,"result":{"command":"restore","ok":true,"already_restored":false,"reboot_required":false,"link_key":"00"}}"#.as_slice(),
+            br#"{"exit_code":0,"result":{"command":"restore","ok":true,"already_restored":false,"reboot_required":false,"ltk":"00"}}"#.as_slice(),
+            br#"{"exit_code":0,"result":{"command":"restore","ok":true,"already_restored":false,"reboot_required":false,"irk":"00"}}"#.as_slice(),
+            br#"{"exit_code":0,"result":{"arbitrary":"value"}}"#.as_slice(),
+        ] {
+            assert!(
+                serde_json::from_slice::<BrokerResponse>(forged).is_err(),
+                "expected strict BrokerResponse deserialization rejection for {}",
+                String::from_utf8_lossy(forged)
+            );
+        }
     }
 
     #[test]
@@ -1161,7 +1343,6 @@ mod tests {
             assign_clean.clone(),
             BrokerRequest::RestoreNative {
                 instance_id: r"USB\VID_8087&PID_0029\TEST_INSTANCE_01".into(),
-                keys_pipe: None,
                 remove_packages: Vec::new(),
             },
             BrokerRequest::RecoverDirtyJournal { dry_run: true },
@@ -1236,7 +1417,6 @@ mod tests {
             },
             BrokerRequest::RestoreNative {
                 instance_id: r"USB\VID_8087&PID_0029\TEST01".into(),
-                keys_pipe: None,
                 remove_packages: Vec::new(),
             },
             BrokerRequest::RecoverDirtyJournal { dry_run: true },
@@ -1263,14 +1443,27 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let _ = server.serve_loop(&stop_srv, |_c, _r| BrokerResponse {
                 exit_code: 0,
-                result: serde_json::json!({ "ok": true }),
+                result: BrokerResult::RestoreDirty {
+                    ok: true,
+                    dirty: false,
+                    dry_run: true,
+                    recovered: false,
+                    journal_state: None,
+                    already_restored: false,
+                    reboot_required: false,
+                    matches_previous: None,
+                    state_kind: None,
+                },
             });
         });
 
         let resp = BrokerClient::call_pipe(&pipe_name, &BrokerRequest::RecoverDirtyJournal { dry_run: true }, false)
             .expect("call SID-pinned pipe");
         assert_eq!(resp.exit_code, 3);
-        assert_eq!(resp.result["error"]["kind"], "permission_denied");
+        match resp.result {
+            BrokerResult::Error { error, .. } => assert_eq!(error.kind, "permission_denied"),
+            other => panic!("expected BrokerResult::Error, got {other:?}"),
+        }
 
         BrokerServer::signal_stop(&pipe_name, &stop);
         handle.join().expect("broker thread join");
@@ -1421,13 +1614,17 @@ mod tests {
                     match req {
                         BrokerRequest::RecoverDirtyJournal { dry_run } => BrokerResponse {
                             exit_code: 0,
-                            result: serde_json::json!({
-                                "ok": true,
-                                "command": "restore-dirty",
-                                "dirty": false,
-                                "dry_run": dry_run,
-                                "caller_pid": caller.pid,
-                            }),
+                            result: BrokerResult::RestoreDirty {
+                                ok: true,
+                                dirty: false,
+                                dry_run,
+                                recovered: false,
+                                journal_state: None,
+                                already_restored: false,
+                                reboot_required: false,
+                                matches_previous: None,
+                                state_kind: None,
+                            },
                         },
                         _ => BrokerResponse::rejected("unexpected verb in test"),
                     }
@@ -1439,15 +1636,24 @@ mod tests {
         let resp = BrokerClient::call_pipe(&pipe_name, &BrokerRequest::RecoverDirtyJournal { dry_run: true }, false)
             .expect("valid RPC round-trip");
         assert_eq!(resp.exit_code, 0);
-        assert_eq!(resp.result["ok"], true);
-        assert_eq!(resp.result["caller_pid"], std::process::id());
+        match resp.result {
+            BrokerResult::RestoreDirty { ok, dirty, dry_run, .. } => {
+                assert!(ok);
+                assert!(!dirty);
+                assert!(dry_run);
+            }
+            other => panic!("expected BrokerResult::RestoreDirty, got {other:?}"),
+        }
 
         // 2. Raw unknown verb sent directly over the pipe must be rejected with exit_code 2.
         let raw_client = BrokerClient::open_pipe(&pipe_name, false, 2_000).expect("raw client open");
         write_frame(raw_client.0, br#"{"verb":"run_arbitrary_exe","path":"cmd.exe"}"#).expect("write raw frame");
         let reply: BrokerResponse = serde_json::from_slice(&read_frame(raw_client.0).expect("read reply")).unwrap();
         assert_eq!(reply.exit_code, 2);
-        assert_eq!(reply.result["error"]["kind"], "broker_rejected");
+        match reply.result {
+            BrokerResult::Error { error, .. } => assert_eq!(error.kind, "broker_rejected"),
+            other => panic!("expected BrokerResult::Error, got {other:?}"),
+        }
         drop(raw_client);
 
         // 3. Clean server shutdown via stop signal.

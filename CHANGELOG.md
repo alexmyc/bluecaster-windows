@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.0.2] - 2026-12-26
+
+Final Confused-Deputy security closure removing all `BTHPORT\Parameters\Keys` secret-flow paths from `BlueCasterDriverBroker` and enforcing a strictly typed, non-secret `BrokerResponse` schema across broker IPC.
+
+### Security Fixes
+- **Removed `keys_pipe` From `BrokerRequest::RestoreNative` & Separated Key Write-Back (`win_sys::driver_broker`, `bluecaster-driver`, `bluecaster-core`):**
+  - Removed `keys_pipe` from `BrokerRequest::RestoreNative` (`#[serde(deny_unknown_fields)]` rejects any JSON payload containing `keys_pipe`), and removed key-pipe handling from `dispatch_broker_request` and `restore_from_broker`. `LocalSystem` broker IPC never reads from or writes to `HKLM\...\BTHPORT\Parameters\Keys`.
+  - Kept routine Medium-Integrity `RestoreNative` broker calls strictly PnP-only (`BTHUSB` restoration with zero UAC prompts), and added explicit UAC-only (`runas` via `run_uac_only_with`) `bluecaster-driver.exe write-windows-keys <instance-id> --keys-pipe <pipe>` / `core::driver::write_windows_keys` for explicit Windows registry pairing key write-back.
+- **Strictly Typed `BrokerResult` Enum (`BrokerResponse.result`, `#[serde(deny_unknown_fields)]`):**
+  - Replaced raw `serde_json::Value` in `BrokerResponse.result` with a closed `BrokerResult` enum (`Assign`, `Restore`, `RestoreDirty`, `GuardBtAudioProfiles`, `VirtualAudio`, `Error`) decorated with `#[serde(deny_unknown_fields)]` and fixed `BrokerErrorDetail` fields — preventing `replaced_keys`, `replaced_le_keys`, `link_key`, `ltk`, `irk`, or arbitrary JSON structures from ever crossing broker IPC.
+  - Added `broker_response_to_core_json` in `app/src/core/src/driver.rs` to project typed non-secret `BrokerResult` variants for existing caller telemetry and failure mapping.
+- **Regression Tests & Boundary Documentation:**
+  - Added `rejects_restore_native_with_keys_pipe` and `broker_responses_never_serialize_key_material` unit tests in `win_sys::driver_broker` plus updated `broker_request_translation_covers_allowlisted_verbs_only` and `broker_command_lines_and_dispatch_reject_bad_mac`.
+  - Documented the explicit **Per-Command `SYSTEM` Read & Write Boundary** table across all 5 broker verbs in `docs/security-model.md`.
+
+---
+
 ## [2.0.1] - 2026-12-26
 
 Security hardening release closing two Confused-Deputy privilege-boundary vulnerabilities identified during security audit of the `v2.0.0` `BlueCasterDriverBroker` IPC layer, plus documentation precision updates.
