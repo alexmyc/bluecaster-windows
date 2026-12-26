@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.0.3] - 2026-12-26
+
+Functional wiring release completing the `v2.0.2` Confused-Deputy security split by automatically syncing rotated or newly added pairing keys back to Windows via explicit UAC when needed while preserving zero UAC prompts during normal daily use.
+
+### Fixed & Changed
+- **Conditional UAC `write_windows_keys()` Sync on Pairing Key Rotation (`core::driver`, `core::pairing`, `core::resident`):**
+  - Track the baseline DPAPI-sealed Windows pairing keys (`link_keys` and `le_keys`) on `import_windows`, `export_windows_keys`, `assign_with_policy`, direct connect startup (`connect_on_start`), and `AdoptWinUsbSession`.
+  - During `driver::restore()` over `BlueCasterDriverBroker`, compare current session keys against the baseline:
+    - **Unchanged keys:** Execute PnP-only `RestoreNative` via the broker with **zero UAC prompts**.
+    - **Added or rotated keys:** Invoke explicit UAC (`runas`) `driver::write_windows_keys()` before reloading `BTHUSB`. If UAC is declined or key write-back fails, retain `sync_pending = true` against the prior Windows baseline, still complete native Bluetooth restoration, log a warning, and surface a non-intrusive tray balloon + standby status notice (`KeySyncNotice`).
+    - **Sleep / Shutdown (`ShutdownAndRestore`, `SystemSuspend`):** Restore native Bluetooth immediately (`restore_for_power_transition`) and defer modal UAC key write-back (`sync_pending = true`) until the next normal disconnect/restore.
+- **Unit Tests (`core::driver`):** Added `unchanged_session_keys_skip_uac_write_windows_keys`, `rotated_or_added_session_keys_invoke_write_windows_keys_and_surface_uac_cancel_notice`, and `le_key_rotation_sets_include_le_for_uac_write_back`.
+- **Release Hygiene:** Pruned superseded `v2.0.0` and `v2.0.1` GitHub releases/tags (`ExportKeysToCallerPipe` / `keys_pipe` precursors).
+
+---
+
 ## [2.0.2] - 2026-12-26
 
 Final Confused-Deputy security closure removing all `BTHPORT\Parameters\Keys` secret-flow paths from `BlueCasterDriverBroker` and enforcing a strictly typed, non-secret `BrokerResponse` schema across broker IPC.

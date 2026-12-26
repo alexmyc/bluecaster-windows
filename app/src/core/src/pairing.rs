@@ -405,6 +405,7 @@ pub fn import_windows(state: &Arc<CoreState>, adapter: &str, only: Option<&[Stri
         kept.len(),
         added.len()
     );
+    crate::driver::record_windows_key_baseline(&dir, &radio);
     Ok(serde_json::to_value(WindowsImport { adapter_found, imported, kept, added }).unwrap_or(Value::Null))
 }
 

@@ -2434,18 +2434,24 @@ fn run_auto_switch_loop(
                     match crate::driver::restore(&state, &adapter_id, &[]) {
                         Ok(_) => {
                             tracing::info!("boot watchdog: restored native Bluetooth ({adapter_label})");
-                            send_balloon(
-                                "Bluetooth Hi-Fi Watchdog",
-                                format!("Restored {adapter_label} to native Windows Bluetooth"),
-                            );
-                            send_ui(&sm, Some(native_status_label.clone()));
+                            if let Some(note) = take_key_sync_ui_note(&send_balloon, true) {
+                                send_ui(&sm, Some(note));
+                            } else {
+                                send_balloon(
+                                    "Bluetooth Hi-Fi Watchdog",
+                                    format!("Restored {adapter_label} to native Windows Bluetooth"),
+                                );
+                                send_ui(&sm, Some(native_status_label.clone()));
+                            }
                         }
                         Err(e) => {
                             tracing::error!("boot watchdog: adapter restore failed ({})", e.code);
-                            send_balloon(
-                                "Bluetooth Hi-Fi Watchdog",
-                                "Bluetooth adapter stranded on WinUSB — click Restore Native BT".into(),
-                            );
+                            if take_key_sync_ui_note(&send_balloon, false).is_none() {
+                                send_balloon(
+                                    "Bluetooth Hi-Fi Watchdog",
+                                    "Bluetooth adapter stranded on WinUSB — click Restore Native BT".into(),
+                                );
+                            }
                         }
                     }
                 } else {
@@ -2510,6 +2516,9 @@ fn run_auto_switch_loop(
             .cloned();
         if let Some(target) = matched {
             tracing::info!("startup: direct-connecting target headphone {} ({})", target.name, target.address);
+            if !adapter_id.is_empty() {
+                crate::driver::capture_session_key_baseline(&state, &adapter_id);
+            }
             let _ = cfg.sync_to_data_dir(&state.config_dir());
             state.refresh_profiles_from_disk();
             let now = Instant::now();
@@ -2556,7 +2565,7 @@ fn run_auto_switch_loop(
                         ldac_auto::hide_virtual_endpoints_for_idle();
                         ldac_auto::unquarantine_all_native_bt_profiles(&state.config_dir());
                         if !adapter_id.is_empty() {
-                            if let Err(e) = crate::driver::restore(&state, &adapter_id, &[]) {
+                            if let Err(e) = crate::driver::restore_for_power_transition(&state, &adapter_id, &[]) {
                                 tracing::error!("shutdown: native Bluetooth restore failed ({})", e.code);
                             }
                         } else {
@@ -2600,7 +2609,7 @@ fn run_auto_switch_loop(
                             w.pause_and_release_radio();
                         }
                         if !adapter_id.is_empty() {
-                            match crate::driver::restore(&state, &adapter_id, &[]) {
+                            match crate::driver::restore_for_power_transition(&state, &adapter_id, &[]) {
                                 Ok(_) => {
                                     let _ = sm.handle(SwitchInput::DriverRestoreOk, Instant::now());
                                     send_ui(&sm, Some(native_status_label.clone()));
@@ -2631,7 +2640,15 @@ fn run_auto_switch_loop(
                             if cfg.adapter.restore_on_boot_if_stranded && !adapter_id.is_empty() =>
                         {
                             if crate::driver::restore(&state, &adapter_id, &[]).is_ok() {
-                                send_ui(&sm, Some(native_status_label.clone()));
+                                send_ui(
+                                    &sm,
+                                    Some(
+                                        take_key_sync_ui_note(&send_balloon, true)
+                                            .unwrap_or_else(|| native_status_label.clone()),
+                                    ),
+                                );
+                            } else {
+                                let _ = take_key_sync_ui_note(&send_balloon, false);
                             }
                         }
                         WatchdogStatus::CorruptJournal(msg) => {
@@ -2695,11 +2712,18 @@ fn run_auto_switch_loop(
                             }
                             let _ = sm.handle(SwitchInput::DriverRestoreOk, Instant::now());
                             handover = None;
-                            send_ui(&sm, Some(native_status_label.clone()));
+                            send_ui(
+                                &sm,
+                                Some(
+                                    take_key_sync_ui_note(&send_balloon, true)
+                                        .unwrap_or_else(|| native_status_label.clone()),
+                                ),
+                            );
                         }
                         Err(e) => {
                             tracing::error!("tray: adapter restore failed ({})", e.code);
                             let _ = sm.handle(SwitchInput::DriverRestoreFailed(e.code.clone()), Instant::now());
+                            let _ = take_key_sync_ui_note(&send_balloon, false);
                             send_ui(&sm, Some("Adapter on WinUSB (restore failed)".into()));
                         }
                     }
@@ -2847,6 +2871,9 @@ fn run_auto_switch_loop(
             }
             Ok(AutoCmd::AdoptWinUsbSession(target)) => {
                 standby_detector.reset();
+                if !adapter_id.is_empty() {
+                    crate::driver::capture_session_key_baseline(&state, &adapter_id);
+                }
                 let now = Instant::now();
                 let different_device =
                     sm.active_target().is_none_or(|cur| !cur.address.eq_ignore_ascii_case(&target.address));
@@ -3303,6 +3330,12 @@ fn run_auto_switch_loop(
     }
 }
 
+fn take_key_sync_ui_note(send_balloon: &impl Fn(&str, String), ok: bool) -> Option<String> {
+    let notice = crate::driver::take_key_sync_notice()?;
+    send_balloon(&notice.title, notice.message);
+    ok.then_some(notice.status_note)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_auto_actions(
     state: &Arc<CoreState>,
@@ -3472,10 +3505,11 @@ fn execute_auto_actions(
                                 send_auto_paused_banner,
                                 send_balloon,
                             );
-                            send_ui(sm, Some(native_label));
+                            send_ui(sm, Some(take_key_sync_ui_note(send_balloon, true).unwrap_or(native_label)));
                         }
                         Err(e) => {
                             tracing::error!("ldac_auto: automatic native BT restore failed ({})", e.code);
+                            let _ = take_key_sync_ui_note(send_balloon, false);
                             let next = sm.handle(SwitchInput::DriverRestoreFailed(e.code), Instant::now());
                             execute_auto_actions(
                                 state,
