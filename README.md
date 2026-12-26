@@ -16,7 +16,7 @@
 *Hardened Windows systems fork of [BlueCaster](https://github.com/SeiyaFunaokaJP/BlueCaster) (displayed as **Bluetooth Hi-Fi** in the Windows system tray and virtual playback endpoint).*
 *OS Validation Status: **Windows 10 (Build 19045): Maintainer Hardware-Tested | Windows 11: Architecturally Compatible (Pending Maintainer Hardware Run)**.*
 
-### Engineering Highlights at a Glance (`v2.0.0`)
+### Engineering Highlights at a Glance (`v2.0.4`)
 
 | Dimension | Verified Result | Evidence |
 |---|---|---|
@@ -24,8 +24,8 @@
 | **Audio Pipeline Latency** | **`5.8 µs`** p50 (`0.23%` CPU) LDAC 990 · **`180.5 µs`** p50 (`0.85%` CPU) AAC VBR 5 · **`2.1 µs`** p50 (`0.08%` CPU) SBC-XQ | [`--benchmark-json`](docs/benchmarks.md) |
 | **Sub-ms Clocking & Memory Discipline** | **`123.2 µs`** p50 Windows `HighResTimer` wake jitter · **`< 0.1 ms`** 1-hour virtual-clock drift · **`0 B`** hot-loop Rust heap alloc · `VirtualLock` RAM pinning & 64 B cache-line isolation | [`hires_timer.rs`](app/src/crates/win-sys/src/hires_timer.rs), [`mem_lock.rs`](app/src/crates/win-sys/src/mem_lock.rs), [`a2dp_no_alloc.rs`](app/src/crates/pipeline/tests/a2dp_no_alloc.rs) |
 | **Zero-Alloc Overlapped WinUSB & EDR Packing** | Pre-allocated `VirtualLock` `OVERLAPPED` bulk TX ring (`hEvent \| 1`), `2-DH5`/`3-DH5` baseband slot alignment, live closed-loop ACL RTT / RSSI / LQ telemetry | [`winusb_ring.rs`](app/src/crates/win-sys/src/winusb_ring.rs), [`packetizer.rs`](app/src/crates/pipeline/src/packetizer.rs) |
-| **Privilege Separation & Binary Hardening** | **Medium-Integrity (`RunLevel Limited`) `bluecaster-core.exe`** + minimal `LocalSystem` **5-verb** `BlueCasterDriverBroker` (server-derived `%ProgramData%` paths, installer SID binding, per-command authorization, zero `BTHPORT\Parameters\Keys` broker reads/writes, strictly typed `BrokerResult`, UAC-only key export & automatic UAC write-back only on key rotation); **`19/24`** zero-`unsafe` crates (**`16`** `#![forbid(unsafe_code)]`); CI-asserted PE **`GUARD_CF` + `DYNAMIC_BASE` + `NX_COMPAT`** | [`driver_broker.rs`](app/src/crates/win-sys/src/driver_broker.rs), [`docs/security-model.md`](docs/security-model.md) |
-| **Automated Verification & Chaos Testing** | **`2,435`** passing workspace tests (`0` failures, `0` warnings) incl. **Pipeline Integration Test (Mock-HCI)** (30,000+ frames, 1-hour drift, ACL stall & USB surprise-removal chaos) + weekly libFuzzer + ASan (`0` crashes) | [`e2e_mock_hci.rs`](app/src/crates/pipeline/tests/e2e_mock_hci.rs), [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
+| **Privilege Separation & Binary Hardening** | **Medium-Integrity (`RunLevel Limited`) `bluecaster-core.exe`** + minimal `LocalSystem` **5-verb** `BlueCasterDriverBroker` (server-derived `%ProgramData%` paths, installer SID binding, per-command authorization, zero `BTHPORT\Parameters\Keys` broker reads/writes, strictly typed `BrokerResult`, UAC-only key export & restart-persistent conditional UAC key write-back on rotation); **`19/24`** zero-`unsafe` crates (**`16`** `#![forbid(unsafe_code)]`); CI-asserted PE **`GUARD_CF` + `DYNAMIC_BASE` + `NX_COMPAT`** | [`driver_broker.rs`](app/src/crates/win-sys/src/driver_broker.rs), [`docs/security-model.md`](docs/security-model.md) |
+| **Automated Verification & Chaos Testing** | **`2,436`** passing workspace tests (`0` failures, `0` warnings) incl. **Pipeline Integration Test (Mock-HCI)** (30,000+ frames, 1-hour drift, ACL stall & USB surprise-removal chaos) + weekly libFuzzer + ASan (`0` crashes) | [`e2e_mock_hci.rs`](app/src/crates/pipeline/tests/e2e_mock_hci.rs), [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
 | **Crash & Driver Safety** | 4-state atomic WAL `DriverJournal` + ACL-locked `%ProgramFiles%\BlueCaster\` & `%ProgramData%\BlueCaster\` `SYSTEM` Boot Recovery | [`driver_journal.rs`](app/src/crates/win-sys/src/driver_journal.rs), [`Install-AutoStart.ps1`](scripts/Install-AutoStart.ps1) |
 
 ---
@@ -181,7 +181,7 @@ cargo test --manifest-path fuzz/Cargo.toml
 - **[Security Model & Threat Analysis](docs/security-model.md)** — Trust boundaries, Medium-Integrity privilege separation (`BlueCasterDriverBroker`), ACL-hardened Boot Recovery, DPAPI/SDDL key handling, and fuzzing guide.
 - **[Security Policy](SECURITY.md)** — Supported versions and private vulnerability reporting.
 - **[Reproducible Benchmarks & A/B Methodology](docs/benchmarks.md)** — Empirical `--benchmark-json` measurements (`v2.0.0`) and A/B test protocol.
-- **[Changelog](CHANGELOG.md)** — Release history (`v2.0.3`, `v2.0.2`, `v1.0.0`).
+- **[Changelog](CHANGELOG.md)** — Release history (`v2.0.4`, `v2.0.3`, `v2.0.2`, `v1.0.0`).
 - **[License](LICENSE)**, **[Notice](NOTICE)** & **[Third-Party Notices](THIRD_PARTY_NOTICES.md)** — Complete licensing, patent, and trademark compliance documentation.
 
 ---

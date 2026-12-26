@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use ipc::{ErrorInfo, Msg};
 use serde_json::Value;
 use session_host::elevation::ElevatedError;
+use sha2::{Digest, Sha256};
 use win_sys::bt_radios::WindowsRadio;
 
 use crate::state::CoreState;
@@ -447,20 +448,37 @@ fn stored_le_bonds(config: &Path, radio: &str) -> Option<Vec<bt_host::le_bond_fi
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LeBondFingerprint {
-    addr_type: u8,
-    ltk: String,
-    ediv: u16,
-    erand: String,
-    irk: Option<String>,
-    key_size: u8,
+const KEY_SYNC_STATE_FILE: &str = "windows_key_sync_state.json";
+
+fn key_sync_state_path(config: &Path) -> PathBuf {
+    config.join(KEY_SYNC_STATE_FILE)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+fn sha256_hex(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part.as_bytes());
+        hasher.update([0u8]);
+    }
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn radio_fingerprint(radio: &str) -> String {
+    sha256_hex(&["BlueCaster-Radio-v1", &radio.to_ascii_uppercase()])
+}
+
+fn peer_fingerprint(radio_upper: &str, peer_upper: &str) -> String {
+    sha256_hex(&["BlueCaster-Peer-v1", radio_upper, peer_upper])
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct PairingKeySnapshot {
+    /// Map of domain-separated `peer_fingerprint` -> SHA-256 of `(radio, peer, link_key)`.
+    #[serde(default)]
     link_keys: BTreeMap<String, String>,
-    le_keys: BTreeMap<String, LeBondFingerprint>,
+    /// Map of domain-separated `peer_fingerprint` -> SHA-256 of `(radio, peer, LE bond tuple)`.
+    #[serde(default)]
+    le_keys: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -469,6 +487,7 @@ struct PairingKeyDiff {
     rotated_link: usize,
     added_le: usize,
     rotated_le: usize,
+    changed_peer_fps: Vec<String>,
 }
 
 impl PairingKeyDiff {
@@ -488,17 +507,33 @@ impl PairingKeyDiff {
 impl PairingKeySnapshot {
     fn diff(&self, current: &Self) -> PairingKeyDiff {
         let mut diff = PairingKeyDiff::default();
-        for (addr, key) in &current.link_keys {
-            match self.link_keys.get(addr) {
-                None => diff.added_link += 1,
-                Some(prev) if prev != key => diff.rotated_link += 1,
+        for (peer_fp, key_fp) in &current.link_keys {
+            match self.link_keys.get(peer_fp) {
+                None => {
+                    diff.added_link += 1;
+                    diff.changed_peer_fps.push(peer_fp.clone());
+                }
+                Some(prev) if prev != key_fp => {
+                    diff.rotated_link += 1;
+                    diff.changed_peer_fps.push(peer_fp.clone());
+                }
                 Some(_) => {}
             }
         }
-        for (addr, bond) in &current.le_keys {
-            match self.le_keys.get(addr) {
-                None => diff.added_le += 1,
-                Some(prev) if prev != bond => diff.rotated_le += 1,
+        for (peer_fp, bond_fp) in &current.le_keys {
+            match self.le_keys.get(peer_fp) {
+                None => {
+                    diff.added_le += 1;
+                    if !diff.changed_peer_fps.contains(peer_fp) {
+                        diff.changed_peer_fps.push(peer_fp.clone());
+                    }
+                }
+                Some(prev) if prev != bond_fp => {
+                    diff.rotated_le += 1;
+                    if !diff.changed_peer_fps.contains(peer_fp) {
+                        diff.changed_peer_fps.push(peer_fp.clone());
+                    }
+                }
                 Some(_) => {}
             }
         }
@@ -506,16 +541,44 @@ impl PairingKeySnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct BaselineRecord {
     snapshot: PairingKeySnapshot,
     /// True when rotated session keys have not yet been synced to Windows
     /// (for example because UAC was cancelled or a power transition deferred sync).
+    #[serde(default)]
     sync_pending: bool,
+}
+
+fn key_sync_schema_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PersistedKeySyncState {
+    #[serde(default = "key_sync_schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    radios: BTreeMap<String, BaselineRecord>,
 }
 
 static WINDOWS_KEY_BASELINE: Mutex<BTreeMap<String, BaselineRecord>> = Mutex::new(BTreeMap::new());
 static LAST_KEY_SYNC_NOTICE: Mutex<Option<KeySyncNotice>> = Mutex::new(None);
+type KeySyncPreUacHook = Arc<dyn Fn(&str) + Send + Sync>;
+static KEY_SYNC_PRE_UAC_HOOK: Mutex<Option<KeySyncPreUacHook>> = Mutex::new(None);
+
+/// Registers an optional tray notification callback invoked right before UAC
+/// `write_windows_keys` prompts for rotated pairing keys.
+pub(crate) fn set_key_sync_pre_uac_hook(hook: impl Fn(&str) + Send + Sync + 'static) {
+    *KEY_SYNC_PRE_UAC_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
+}
+
+fn notify_pre_uac(msg: &str) {
+    let hook = KEY_SYNC_PRE_UAC_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(cb) = hook {
+        cb(msg);
+    }
+}
 
 /// Non-intrusive notice surfaced to the tray when UAC key write-back on
 /// pairing key rotation was declined or failed during restore.
@@ -546,6 +609,39 @@ pub fn take_key_sync_notice() -> Option<KeySyncNotice> {
     LAST_KEY_SYNC_NOTICE.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+fn load_persisted_key_sync_state(config: &Path) -> PersistedKeySyncState {
+    let path = key_sync_state_path(config);
+    match win_sys::fs::read_to_string_no_reparse(&path) {
+        Ok(text) => serde_json::from_str(text.trim_start_matches('\u{FEFF}')).unwrap_or_else(|e| {
+            tracing::warn!("driver: invalid {}: {e}", path.display());
+            PersistedKeySyncState { schema_version: key_sync_schema_version(), radios: BTreeMap::new() }
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            PersistedKeySyncState { schema_version: key_sync_schema_version(), radios: BTreeMap::new() }
+        }
+        Err(e) => {
+            tracing::warn!("driver: cannot read {}: {e}", path.display());
+            PersistedKeySyncState { schema_version: key_sync_schema_version(), radios: BTreeMap::new() }
+        }
+    }
+}
+
+fn save_persisted_key_sync_state(config: &Path, radio_fp: &str, record: &BaselineRecord) {
+    let _ = std::fs::create_dir_all(config);
+    let path = key_sync_state_path(config);
+    let mut persisted = load_persisted_key_sync_state(config);
+    persisted.schema_version = key_sync_schema_version();
+    persisted.radios.insert(radio_fp.to_string(), record.clone());
+    match serde_json::to_vec_pretty(&persisted) {
+        Ok(bytes) => {
+            if let Err(e) = win_sys::fs::write_atomic(&path, &bytes) {
+                tracing::warn!("driver: cannot write {}: {e}", path.display());
+            }
+        }
+        Err(e) => tracing::warn!("driver: cannot serialize key sync state: {e}"),
+    }
+}
+
 fn resolve_radio_address(state: &CoreState, instance_id: &str) -> Option<String> {
     let (_, s) = state.snapshot();
     if let Some(addr) = s
@@ -564,13 +660,22 @@ fn resolve_radio_address(state: &CoreState, instance_id: &str) -> Option<String>
         .filter(|a| bt_host::parse_addr(a).is_some())
 }
 
-fn snapshot_dpapi_keys_for_radio(config: &Path, radio: &str) -> PairingKeySnapshot {
+fn snapshot_dpapi_keys_with_peers(config: &Path, radio: &str) -> (PairingKeySnapshot, BTreeMap<String, String>) {
+    let radio_upper = radio.to_ascii_uppercase();
     let radio_addr = bt_host::parse_addr(radio);
     let entries =
         bt_host::link_keys::entries_for_adapter(&bluecaster_core::paths::link_keys_file(config), radio_addr.as_ref());
+    let mut peer_macs = BTreeMap::new();
     let link_keys = entries
         .into_iter()
-        .map(|e| (bt_host::addr_str(&e.addr).to_ascii_uppercase(), hex(&e.key)))
+        .map(|e| {
+            let peer_upper = bt_host::addr_str(&e.addr).to_ascii_uppercase();
+            let peer_fp = peer_fingerprint(&radio_upper, &peer_upper);
+            let key_hex = hex(&e.key);
+            let key_fp = sha256_hex(&["BlueCaster-LinkKey-v1", &radio_upper, &peer_upper, &key_hex]);
+            peer_macs.insert(peer_fp.clone(), peer_upper);
+            (peer_fp, key_fp)
+        })
         .collect::<BTreeMap<_, _>>();
 
     let le_keys = stored_le_bonds(config, radio)
@@ -582,75 +687,138 @@ fn snapshot_dpapi_keys_for_radio(config: &Path, radio: &str) -> PairingKeySnapsh
                 rev.reverse();
                 hex(&rev)
             };
-            let addr = bt_host::addr_str(&b.addr).to_ascii_uppercase();
-            let fp = LeBondFingerprint {
-                addr_type: b.addr_type,
-                ltk: wire(b.ltk),
-                ediv: b.ediv,
-                erand: format!("{:016x}", u64::from_be_bytes(b.rand)),
-                irk: (b.irk != [0; 16]).then(|| wire(b.irk)),
-                key_size: b.key_size,
-            };
-            (addr, fp)
+            let peer_upper = bt_host::addr_str(&b.addr).to_ascii_uppercase();
+            let peer_fp = peer_fingerprint(&radio_upper, &peer_upper);
+            let addr_type = b.addr_type.to_string();
+            let ltk = wire(b.ltk);
+            let ediv = b.ediv.to_string();
+            let erand = format!("{:016x}", u64::from_be_bytes(b.rand));
+            let irk = if b.irk != [0; 16] { wire(b.irk) } else { String::new() };
+            let key_size = b.key_size.to_string();
+            let bond_fp = sha256_hex(&[
+                "BlueCaster-LeBond-v1",
+                &radio_upper,
+                &peer_upper,
+                &addr_type,
+                &ltk,
+                &ediv,
+                &erand,
+                &irk,
+                &key_size,
+            ]);
+            peer_macs.entry(peer_fp.clone()).or_insert(peer_upper);
+            (peer_fp, bond_fp)
         })
         .collect::<BTreeMap<_, _>>();
 
-    PairingKeySnapshot { link_keys, le_keys }
+    (PairingKeySnapshot { link_keys, le_keys }, peer_macs)
 }
 
-/// Records the Windows pairing-key baseline for `radio` from the currently
-/// sealed DPAPI files (called after `import_windows`, `export_windows_keys`, or
-/// successful `write_windows_keys`).
+fn snapshot_dpapi_keys_for_radio(config: &Path, radio: &str) -> PairingKeySnapshot {
+    snapshot_dpapi_keys_with_peers(config, radio).0
+}
+
+fn format_pre_uac_sync_notice(config: &Path, changed_peer_macs: &[String]) -> String {
+    let saved = bluecaster_core::devices::load(config);
+    let mut names: Vec<String> = Vec::new();
+    for mac in changed_peer_macs {
+        if let Some(dev) = saved.iter().find(|d| d.address.eq_ignore_ascii_case(mac)) {
+            let name = dev.name.trim();
+            if !name.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    match names.as_slice() {
+        [] => "Syncing rotated pairing keys for Bluetooth device to Windows...".into(),
+        [only] => format!("Syncing rotated pairing keys for {only} to Windows..."),
+        [first, rest @ ..] => format!("Syncing rotated pairing keys for {first} (+{} more) to Windows...", rest.len()),
+    }
+}
+
+/// Records the Windows pairing-key SHA-256 fingerprint baseline for `radio` from
+/// the currently sealed DPAPI files and persists `sync_pending = false` atomically
+/// (called after `import_windows`, `export_windows_keys`, or successful
+/// `write_windows_keys`).
 pub(crate) fn record_windows_key_baseline(config: &Path, radio: &str) {
     let snap = snapshot_dpapi_keys_for_radio(config, radio);
-    let mut map = WINDOWS_KEY_BASELINE.lock().unwrap_or_else(|e| e.into_inner());
-    map.insert(radio.to_ascii_uppercase(), BaselineRecord { snapshot: snap, sync_pending: false });
+    let radio_fp = radio_fingerprint(radio);
+    let rec = BaselineRecord { snapshot: snap, sync_pending: false };
+    WINDOWS_KEY_BASELINE.lock().unwrap_or_else(|e| e.into_inner()).insert(radio_fp.clone(), rec.clone());
+    save_persisted_key_sync_state(config, &radio_fp, &rec);
 }
 
-/// Captures the pre-session DPAPI key baseline for `instance_id` before
-/// taking over or streaming on WinUSB, unless an unsynced rotation from an
-/// earlier cancelled/deferred sync is still pending.
+fn load_or_seed_baseline_into(config: &Path, radio: &str, baselines: &Mutex<BTreeMap<String, BaselineRecord>>) {
+    let current = snapshot_dpapi_keys_for_radio(config, radio);
+    let radio_fp = radio_fingerprint(radio);
+    let mut map = baselines.lock().unwrap_or_else(|e| e.into_inner());
+    if !map.contains_key(&radio_fp)
+        && let Some(rec) = load_persisted_key_sync_state(config).radios.remove(&radio_fp)
+    {
+        map.insert(radio_fp.clone(), rec);
+    }
+    if let Some(rec) = map.get_mut(&radio_fp) {
+        if rec.snapshot.diff(&current).has_changes() && !rec.sync_pending {
+            rec.sync_pending = true;
+            save_persisted_key_sync_state(config, &radio_fp, rec);
+        }
+        tracing::debug!("driver: loaded key sync baseline (sync_pending={})", rec.sync_pending);
+        return;
+    }
+    let seeded = BaselineRecord { snapshot: current, sync_pending: false };
+    save_persisted_key_sync_state(config, &radio_fp, &seeded);
+    map.insert(radio_fp, seeded);
+}
+
+/// Captures or hydrates the pre-session Windows key fingerprint baseline for
+/// `instance_id` before taking over or streaming on WinUSB, preserving any
+/// persisted unsynced rotation (`sync_pending` / older baseline) across restarts.
 pub(crate) fn capture_session_key_baseline(state: &CoreState, instance_id: &str) {
     let Some(radio) = resolve_radio_address(state, instance_id) else {
         return;
     };
-    let config = state.config_dir();
-    let snap = snapshot_dpapi_keys_for_radio(&config, &radio);
-    let mut map = WINDOWS_KEY_BASELINE.lock().unwrap_or_else(|e| e.into_inner());
-    let key = radio.to_ascii_uppercase();
-    if map.get(&key).is_some_and(|rec| rec.sync_pending) {
-        tracing::debug!("driver: keeping prior key baseline for {radio} while sync_pending=true");
-        return;
-    }
-    map.insert(key, BaselineRecord { snapshot: snap, sync_pending: false });
+    load_or_seed_baseline_into(&state.config_dir(), &radio, &WINDOWS_KEY_BASELINE);
 }
 
-fn sync_rotated_keys_with<F>(
+fn sync_rotated_keys_with<B, F>(
     config: &Path,
     radio: &str,
     baselines: &Mutex<BTreeMap<String, BaselineRecord>>,
     allow_uac_prompt: bool,
+    mut before_uac_fn: B,
     mut write_fn: F,
 ) -> KeySyncOutcome
 where
+    B: FnMut(&str),
     F: FnMut(bool) -> Result<Value, ErrorInfo>,
 {
-    let current = snapshot_dpapi_keys_for_radio(config, radio);
-    let radio_key = radio.to_ascii_uppercase();
+    let (current, peer_macs) = snapshot_dpapi_keys_with_peers(config, radio);
+    let radio_fp = radio_fingerprint(radio);
 
-    let diff = {
+    let (diff, changed_macs) = {
         let mut map = baselines.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(rec) = map.get_mut(&radio_key) else {
-            map.insert(radio_key, BaselineRecord { snapshot: current, sync_pending: false });
+        if !map.contains_key(&radio_fp)
+            && let Some(rec) = load_persisted_key_sync_state(config).radios.remove(&radio_fp)
+        {
+            map.insert(radio_fp.clone(), rec);
+        }
+        let Some(rec) = map.get_mut(&radio_fp) else {
+            let seeded = BaselineRecord { snapshot: current, sync_pending: false };
+            save_persisted_key_sync_state(config, &radio_fp, &seeded);
+            map.insert(radio_fp, seeded);
             return KeySyncOutcome::Unchanged;
         };
         let d = rec.snapshot.diff(&current);
         if !d.has_changes() {
-            rec.sync_pending = false;
+            if rec.sync_pending {
+                rec.sync_pending = false;
+                save_persisted_key_sync_state(config, &radio_fp, rec);
+            }
             return KeySyncOutcome::Unchanged;
         }
         if !allow_uac_prompt {
             rec.sync_pending = true;
+            save_persisted_key_sync_state(config, &radio_fp, rec);
             let changed_keys = d.total_changed();
             tracing::warn!(
                 "driver: deferring UAC key write-back during power transition ({changed_keys} key(s) changed: +{} link / ~{} link / +{} LE / ~{} LE)",
@@ -661,11 +829,14 @@ where
             );
             return KeySyncOutcome::Deferred { changed_keys };
         }
-        d
+        let macs: Vec<String> = d.changed_peer_fps.iter().filter_map(|fp| peer_macs.get(fp).cloned()).collect();
+        (d, macs)
     };
 
     let changed_keys = diff.total_changed();
     let include_le = diff.has_le_changes();
+    let pre_uac_msg = format_pre_uac_sync_notice(config, &changed_macs);
+    tracing::warn!("{pre_uac_msg}");
     tracing::info!(
         "driver: pairing key rotation detected for {radio} (+{} link, ~{} link, +{} LE, ~{} LE); prompting explicit UAC write_windows_keys",
         diff.added_link,
@@ -673,23 +844,27 @@ where
         diff.added_le,
         diff.rotated_le,
     );
+    before_uac_fn(&pre_uac_msg);
 
     match write_fn(include_le) {
         Ok(_) => {
-            let mut map = baselines.lock().unwrap_or_else(|e| e.into_inner());
-            map.insert(radio_key, BaselineRecord { snapshot: current, sync_pending: false });
+            let rec = BaselineRecord { snapshot: current, sync_pending: false };
+            save_persisted_key_sync_state(config, &radio_fp, &rec);
+            baselines.lock().unwrap_or_else(|e| e.into_inner()).insert(radio_fp, rec);
             tracing::info!("driver: synced {changed_keys} updated pairing key(s) back to Windows via UAC");
             KeySyncOutcome::Synced { changed_keys }
         }
         Err(e) => {
             let uac_cancelled = e.code == "adapter.uac_cancelled";
             let mut map = baselines.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rec) = map.get_mut(&radio_key) {
+            if let Some(rec) = map.get_mut(&radio_fp) {
                 rec.sync_pending = true;
+                save_persisted_key_sync_state(config, &radio_fp, rec);
             }
             if uac_cancelled {
                 tracing::warn!(
-                    "driver: UAC declined for write-windows-keys ({changed_keys} key(s) remain only in DPAPI until next sync)"
+                    "driver: UAC declined for write-windows-keys ({changed_keys} key(s) remain pending sync in {})",
+                    KEY_SYNC_STATE_FILE
                 );
                 KeySyncOutcome::Failed(KeySyncNotice {
                     uac_cancelled: true,
@@ -1395,9 +1570,14 @@ fn restore_inner(
     // session, prompt explicit UAC `write_windows_keys` before reloading BTHUSB.
     let keys_sender = if use_broker {
         if let Some(ref radio) = radio_for_sync {
-            let outcome = sync_rotated_keys_with(&config, radio, &WINDOWS_KEY_BASELINE, allow_uac_key_sync, |_| {
-                write_windows_keys(state, instance_id)
-            });
+            let outcome = sync_rotated_keys_with(
+                &config,
+                radio,
+                &WINDOWS_KEY_BASELINE,
+                allow_uac_key_sync,
+                notify_pre_uac,
+                |_| write_windows_keys(state, instance_id),
+            );
             if let KeySyncOutcome::Failed(notice) = outcome {
                 set_last_key_sync_notice(Some(notice));
             }
@@ -1488,8 +1668,16 @@ fn restore_inner(
 
 fn has_le_key_changes(config: &Path, radio: &str) -> bool {
     let current = snapshot_dpapi_keys_for_radio(config, radio);
+    let radio_fp = radio_fingerprint(radio);
     let map = WINDOWS_KEY_BASELINE.lock().unwrap_or_else(|e| e.into_inner());
-    map.get(&radio.to_ascii_uppercase()).is_some_and(|rec| rec.snapshot.diff(&current).has_le_changes())
+    if let Some(rec) = map.get(&radio_fp) {
+        return rec.snapshot.diff(&current).has_le_changes();
+    }
+    drop(map);
+    load_persisted_key_sync_state(config)
+        .radios
+        .get(&radio_fp)
+        .is_some_and(|rec| rec.snapshot.diff(&current).has_le_changes())
 }
 
 /// Writes BlueCaster's saved pairing keys back to Windows'
@@ -1788,17 +1976,20 @@ mod tests {
         bt_host::link_keys::store_for_adapter(&shared, Some(&radio), &peer, &[0xAB; 16], 4);
 
         let baselines = Mutex::new(BTreeMap::new());
-        let initial = snapshot_dpapi_keys_for_radio(&config, &radio_str);
-        baselines
-            .lock()
-            .unwrap()
-            .insert(radio_str.to_ascii_uppercase(), BaselineRecord { snapshot: initial, sync_pending: false });
+        load_or_seed_baseline_into(&config, &radio_str, &baselines);
 
         let mut uac_calls = 0usize;
-        let outcome = sync_rotated_keys_with(&config, &radio_str, &baselines, true, |_include_le| {
-            uac_calls += 1;
-            Ok(serde_json::json!({ "ok": true }))
-        });
+        let outcome = sync_rotated_keys_with(
+            &config,
+            &radio_str,
+            &baselines,
+            true,
+            |_| {},
+            |_include_le| {
+                uac_calls += 1;
+                Ok(serde_json::json!({ "ok": true }))
+            },
+        );
         let _ = std::fs::remove_dir_all(&config);
 
         assert_eq!(uac_calls, 0);
@@ -1812,28 +2003,32 @@ mod tests {
         std::fs::create_dir_all(bluecaster_core::paths::pairing_dir(&config)).unwrap();
         let radio = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01];
         let radio_str = bt_host::addr_str(&radio);
+        let radio_fp = radio_fingerprint(&radio_str);
         let shared = bluecaster_core::paths::link_keys_file(&config);
         let peer1 = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
         let peer2 = [0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC];
         bt_host::link_keys::store_for_adapter(&shared, Some(&radio), &peer1, &[0x11; 16], 4);
 
         let baselines = Mutex::new(BTreeMap::new());
-        let baseline_snap = snapshot_dpapi_keys_for_radio(&config, &radio_str);
-        baselines
-            .lock()
-            .unwrap()
-            .insert(radio_str.to_ascii_uppercase(), BaselineRecord { snapshot: baseline_snap, sync_pending: false });
+        load_or_seed_baseline_into(&config, &radio_str, &baselines);
 
         // Add a newly paired device key during the session.
         bt_host::link_keys::store_for_adapter(&shared, Some(&radio), &peer2, &[0x22; 16], 4);
 
         // 1. User cancels UAC: invoke write_fn once, retain sync_pending, return clear notice.
         let mut calls = 0usize;
-        let cancelled = sync_rotated_keys_with(&config, &radio_str, &baselines, true, |include_le| {
-            calls += 1;
-            assert!(!include_le, "Classic-only change should not set include_le");
-            Err(err("adapter.uac_cancelled", "error.uac_cancelled"))
-        });
+        let cancelled = sync_rotated_keys_with(
+            &config,
+            &radio_str,
+            &baselines,
+            true,
+            |_| {},
+            |include_le| {
+                calls += 1;
+                assert!(!include_le, "Classic-only change should not set include_le");
+                Err(err("adapter.uac_cancelled", "error.uac_cancelled"))
+            },
+        );
         assert_eq!(calls, 1);
         match cancelled {
             KeySyncOutcome::Failed(notice) => {
@@ -1844,32 +2039,53 @@ mod tests {
             }
             other => panic!("expected Failed notice, got {other:?}"),
         }
-        assert!(baselines.lock().unwrap().get(&radio_str.to_ascii_uppercase()).unwrap().sync_pending);
+        assert!(baselines.lock().unwrap().get(&radio_fp).unwrap().sync_pending);
 
         // 2. Rotate peer1's key as well; power-transition mode defers without prompting UAC.
         bt_host::link_keys::store_for_adapter(&shared, Some(&radio), &peer1, &[0x33; 16], 4);
-        let deferred = sync_rotated_keys_with(&config, &radio_str, &baselines, false, |_| {
-            calls += 1;
-            Ok(Value::Null)
-        });
+        let deferred = sync_rotated_keys_with(
+            &config,
+            &radio_str,
+            &baselines,
+            false,
+            |_| panic!("before_uac must not fire when UAC is deferred"),
+            |_| {
+                calls += 1;
+                Ok(Value::Null)
+            },
+        );
         assert_eq!(calls, 1);
         assert_eq!(deferred, KeySyncOutcome::Deferred { changed_keys: 2 });
 
         // 3. User accepts UAC on next normal restore: syncs both changed keys and resets baseline.
-        let synced = sync_rotated_keys_with(&config, &radio_str, &baselines, true, |include_le| {
-            calls += 1;
-            assert!(!include_le);
-            Ok(serde_json::json!({ "ok": true }))
-        });
+        let synced = sync_rotated_keys_with(
+            &config,
+            &radio_str,
+            &baselines,
+            true,
+            |_| {},
+            |include_le| {
+                calls += 1;
+                assert!(!include_le);
+                Ok(serde_json::json!({ "ok": true }))
+            },
+        );
         assert_eq!(calls, 2);
         assert_eq!(synced, KeySyncOutcome::Synced { changed_keys: 2 });
-        assert!(!baselines.lock().unwrap().get(&radio_str.to_ascii_uppercase()).unwrap().sync_pending);
+        assert!(!baselines.lock().unwrap().get(&radio_fp).unwrap().sync_pending);
 
         // 4. Subsequent restore with no new changes skips UAC completely.
-        let unchanged = sync_rotated_keys_with(&config, &radio_str, &baselines, true, |_| {
-            calls += 1;
-            Ok(Value::Null)
-        });
+        let unchanged = sync_rotated_keys_with(
+            &config,
+            &radio_str,
+            &baselines,
+            true,
+            |_| {},
+            |_| {
+                calls += 1;
+                Ok(Value::Null)
+            },
+        );
         let _ = std::fs::remove_dir_all(&config);
         assert_eq!(calls, 2);
         assert_eq!(unchanged, KeySyncOutcome::Unchanged);
@@ -1889,7 +2105,7 @@ mod tests {
             let mut v = vec![0u8; 60];
             v[0..4].copy_from_slice(&1u32.to_le_bytes());
             v[4..8].copy_from_slice(&1i32.to_le_bytes()); // random address type
-            v[8..14].copy_from_slice(&[0xDA, 0x73, 0xF3, 0xA1, 0x04, 0xA8]);
+            v[8..14].copy_from_slice(&[0xC0, 0x11, 0x22, 0x33, 0x44, 0x55]);
             v[14..30].copy_from_slice(&[0x44; 16]);
             v[30..46].copy_from_slice(&[ltk_byte; 16]);
             v[46..48].copy_from_slice(&0x1234u16.to_le_bytes());
@@ -1907,18 +2123,21 @@ mod tests {
         write_tlv_bond(0x55);
 
         let baselines = Mutex::new(BTreeMap::new());
-        let snap = snapshot_dpapi_keys_for_radio(&config, &radio_str);
-        baselines
-            .lock()
-            .unwrap()
-            .insert(radio_str.to_ascii_uppercase(), BaselineRecord { snapshot: snap, sync_pending: false });
+        load_or_seed_baseline_into(&config, &radio_str, &baselines);
 
         let mut calls = 0usize;
         assert_eq!(
-            sync_rotated_keys_with(&config, &radio_str, &baselines, true, |_| {
-                calls += 1;
-                Ok(Value::Null)
-            }),
+            sync_rotated_keys_with(
+                &config,
+                &radio_str,
+                &baselines,
+                true,
+                |_| {},
+                |_| {
+                    calls += 1;
+                    Ok(Value::Null)
+                },
+            ),
             KeySyncOutcome::Unchanged
         );
         assert_eq!(calls, 0);
@@ -1926,15 +2145,102 @@ mod tests {
         // Rotate LTK in DPAPI LE TLV store.
         write_tlv_bond(0x66);
         let mut saw_include_le = false;
-        let synced = sync_rotated_keys_with(&config, &radio_str, &baselines, true, |include_le| {
-            calls += 1;
-            saw_include_le = include_le;
-            Ok(serde_json::json!({ "ok": true }))
-        });
+        let synced = sync_rotated_keys_with(
+            &config,
+            &radio_str,
+            &baselines,
+            true,
+            |_| {},
+            |include_le| {
+                calls += 1;
+                saw_include_le = include_le;
+                Ok(serde_json::json!({ "ok": true }))
+            },
+        );
         let _ = std::fs::remove_dir_all(&config);
 
         assert_eq!(calls, 1);
         assert!(saw_include_le);
         assert_eq!(synced, KeySyncOutcome::Synced { changed_keys: 1 });
+    }
+
+    #[test]
+    fn pending_key_sync_survives_core_process_restart() {
+        let config = std::env::temp_dir().join(format!("bluecaster-keysync-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&config);
+        std::fs::create_dir_all(bluecaster_core::paths::pairing_dir(&config)).unwrap();
+        bluecaster_core::devices::save(&config, "11:22:33:44:55:66", "Test Studio Headphones").unwrap();
+
+        let radio = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x03];
+        let radio_str = bt_host::addr_str(&radio);
+        let radio_fp = radio_fingerprint(&radio_str);
+        let shared = bluecaster_core::paths::link_keys_file(&config);
+        let peer = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let initial_key = [0x42; 16];
+        let rotated_key = [0x99; 16];
+        bt_host::link_keys::store_for_adapter(&shared, Some(&radio), &peer, &initial_key, 4);
+
+        let baselines = Mutex::new(BTreeMap::new());
+        load_or_seed_baseline_into(&config, &radio_str, &baselines);
+
+        // Persisted state file must contain SHA-256 fingerprints only (zero plaintext keys or MACs).
+        let state_raw =
+            std::fs::read_to_string(key_sync_state_path(&config)).expect("read windows_key_sync_state.json");
+        assert!(!state_raw.contains("42424242"), "raw link key leaked: {state_raw}");
+        assert!(!state_raw.contains("11:22:33:44:55:66"), "raw peer MAC leaked: {state_raw}");
+        assert!(!state_raw.contains("AA:BB:CC:DD:EE:03"), "raw radio MAC leaked: {state_raw}");
+
+        // Rotate key and cancel UAC -> persists sync_pending = true while keeping old baseline.
+        bt_host::link_keys::store_for_adapter(&shared, Some(&radio), &peer, &rotated_key, 4);
+        let failed = sync_rotated_keys_with(
+            &config,
+            &radio_str,
+            &baselines,
+            true,
+            |_| {},
+            |_| Err(err("adapter.uac_cancelled", "error.uac_cancelled")),
+        );
+        assert!(matches!(failed, KeySyncOutcome::Failed(ref n) if n.uac_cancelled && n.changed_keys == 1));
+        assert!(load_persisted_key_sync_state(&config).radios.get(&radio_fp).unwrap().sync_pending);
+
+        // Simulate full bluecaster-core.exe process restart (empty in-memory baseline map).
+        baselines.lock().unwrap().clear();
+        load_or_seed_baseline_into(&config, &radio_str, &baselines);
+        assert!(baselines.lock().unwrap().get(&radio_fp).unwrap().sync_pending);
+
+        // On next restore, pre-UAC notice fires with device name and write_windows_keys syncs the rotated key.
+        let mut pre_uac_msgs = Vec::new();
+        let mut write_calls = 0usize;
+        let synced = sync_rotated_keys_with(
+            &config,
+            &radio_str,
+            &baselines,
+            true,
+            |msg| pre_uac_msgs.push(msg.to_string()),
+            |_| {
+                write_calls += 1;
+                Ok(serde_json::json!({ "ok": true }))
+            },
+        );
+        assert_eq!(write_calls, 1);
+        assert_eq!(synced, KeySyncOutcome::Synced { changed_keys: 1 });
+        assert_eq!(pre_uac_msgs, ["Syncing rotated pairing keys for Test Studio Headphones to Windows..."]);
+        assert!(!load_persisted_key_sync_state(&config).radios.get(&radio_fp).unwrap().sync_pending);
+
+        // Follow-up restore with no new rotation skips UAC.
+        let unchanged = sync_rotated_keys_with(
+            &config,
+            &radio_str,
+            &baselines,
+            true,
+            |_| {},
+            |_| {
+                write_calls += 1;
+                Ok(Value::Null)
+            },
+        );
+        let _ = std::fs::remove_dir_all(&config);
+        assert_eq!(write_calls, 1);
+        assert_eq!(unchanged, KeySyncOutcome::Unchanged);
     }
 }

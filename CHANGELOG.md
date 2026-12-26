@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.0.4] - 2026-12-26
+
+Reliability micro-patch persisting hashed pairing-key baselines and deferred sync state across `bluecaster-core.exe` restarts and system reboots.
+
+### Fixed & Changed
+- **Persisted SHA-256 Key Sync Baseline & Pre-UAC Device Notice (`core::driver`, `core::resident`):**
+  - Persist domain-separated SHA-256 fingerprints of the last Windows-synced keys (zero plaintext keys and zero plaintext MACs) plus `sync_pending: bool` atomically (`win_sys::fs::write_atomic`, `read_to_string_no_reparse`) into `data\windows_key_sync_state.json`.
+  - Update the persisted baseline strictly on `record_windows_key_baseline` (`import_windows`, `export_windows_keys`, or successful `write_windows_keys`), and hydrate or seed it on startup (`capture_session_key_baseline`) so deferred power-transition syncs and cancelled UAC prompts survive process restarts and OS reboots.
+  - Surface a clear tray notice and warning log right before prompting UAC (`"Syncing rotated pairing keys for <device> to Windows..."`).
+- **Unit Test (`core::driver`):** Added `pending_key_sync_survives_core_process_restart`.
+
+---
+
 ## [2.0.3] - 2026-12-26
 
 Functional wiring release completing the `v2.0.2` Confused-Deputy security split by automatically syncing rotated or newly added pairing keys back to Windows via explicit UAC when needed while preserving zero UAC prompts during normal daily use.

@@ -2376,6 +2376,14 @@ fn run_auto_switch_loop(
     let send_balloon = |title: &str, text: String| {
         let _ = proxy.send_event(UserEvent::Balloon(BalloonRequest { title: title.into(), text, url: None }));
     };
+    let proxy_key_sync = proxy.clone();
+    crate::driver::set_key_sync_pre_uac_hook(move |msg| {
+        let _ = proxy_key_sync.send_event(UserEvent::Balloon(BalloonRequest {
+            title: "Bluetooth Hi-Fi — Syncing Pairing Keys".into(),
+            text: msg.to_string(),
+            url: None,
+        }));
+    });
 
     // Boot watchdog: inspect WAL driver journal + live adapter state; recover if dirty/stranded on WinUSB
     match ldac_auto::check_boot_watchdog(&cfg, &state.config_dir()) {
