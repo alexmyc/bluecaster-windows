@@ -594,6 +594,10 @@ fn dispatch_broker_request(
     use win_sys::driver_broker::{BrokerRequest, BrokerResponse, verify_broker_pnp_target};
     use win_sys::pipe_peer::{INTEGRITY_HIGH, SYSTEM_SID};
 
+    if let Err(reason) = req.validate() {
+        return BrokerResponse::rejected(&reason);
+    }
+
     let (code, mut result) = match req {
         BrokerRequest::AssignWinUsb {
             instance_id,
@@ -709,6 +713,9 @@ fn dispatch_broker_request(
 /// Strictly MAC-scoped `BTHENUM` audio/AVRCP/HFP profile quarantine handler
 /// executed inside `BlueCasterDriverBroker` for Medium-Integrity clients.
 fn guard_bt_audio_profiles(mac: &str, disable: bool) -> (u8, Value) {
+    if win_sys::bt_profile_guard::normalize_mac_hex(mac).is_none() {
+        return (exit::USAGE, error_json("invalid_mac", "invalid Bluetooth MAC format"));
+    }
     if !win_sys::elevation::is_elevated() {
         return (exit::NOT_ELEVATED, error_json("not_elevated", "guard-bt-audio-profiles needs administrator rights"));
     }
@@ -2679,7 +2686,20 @@ mod tests {
             &medium_caller,
             win_sys::driver_broker::BrokerRequest::GuardBtAudioProfiles { mac: "not-a-mac".into(), disable: true },
         );
-        // Either NOT_ELEVATED or OK is impossible for unvalidated input; verify invalid MAC or un-elevated check.
-        assert_ne!(resp.exit_code, exit::OK);
+        assert_eq!(resp.exit_code, exit::USAGE);
+        assert_eq!(resp.result["error"]["kind"], "broker_rejected");
+
+        let bad_target = dispatch_broker_request(
+            &medium_caller,
+            win_sys::driver_broker::BrokerRequest::AssignWinUsb {
+                instance_id: r"PCI\VEN_8086&DEV_2723\1".into(),
+                allow_untested: true,
+                allow_experimental: false,
+                force_unsupported: false,
+                skip_recovery_check: false,
+            },
+        );
+        assert_eq!(bad_target.exit_code, exit::USAGE);
+        assert_eq!(bad_target.result["error"]["kind"], "broker_rejected");
     }
 }
