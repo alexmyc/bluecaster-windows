@@ -51,13 +51,13 @@ pub(crate) fn run(config: &Path, args: &[&str]) -> Result<(u32, Value), ErrorInf
 
 /// `run` with the caller's errors for a failed start (UAC cancelled, ...).
 ///
-/// **Medium-Integrity Privilege Separation (`v2.0.0`):** When `bluecaster-core`
-/// runs unprivileged (`!win_sys::elevation::is_elevated()`), the 4 privileged
-/// verbs (`assign`, `restore`, `restore-dirty`, `windows-keys`) are routed first
-/// over the SDDL-hardened `BlueCasterDriverBroker` named pipe (zero UAC prompt,
-/// zero Admin token on `bluecaster-core.exe`, verified `SYSTEM`/`Administrators`
-/// pipe owner). If the broker service is not installed/running (e.g. local dev
-/// runs), falls back seamlessly to `session_host::elevation::driver_helper`.
+/// **Medium-Integrity Privilege Separation (`v2.0.1`):** When `bluecaster-core`
+/// runs unprivileged (`!win_sys::elevation::is_elevated()`), the 3 PnP verbs
+/// (`assign`, `restore`, `restore-dirty`) are routed over the SDDL-hardened
+/// `BlueCasterDriverBroker` named pipe using server-derived `%ProgramData%`
+/// paths (zero client paths, zero `windows-keys` / `export-windows-keys`
+/// key-reading over the broker). Key export/reading ALWAYS uses an explicit
+/// one-time UAC (`runas`) elevation prompt (`run_uac_only`).
 pub(crate) fn run_with(
     config: &Path,
     args: &[&str],
@@ -70,6 +70,17 @@ pub(crate) fn run_with(
         tracing::info!("driver broker {} -> exit {code}: {shown:?}", shown_args(args));
         return Ok((code, json));
     }
+    run_uac_only_with(config, args, start_failed)
+}
+
+/// Executes `bluecaster-driver.exe` strictly via explicit UAC (`runas`)
+/// elevation, NEVER delegating through `BlueCasterDriverBroker`. Used for
+/// one-time Windows key export (`export-windows-keys`) / reading (`windows-keys`).
+fn run_uac_only_with(
+    config: &Path,
+    args: &[&str],
+    start_failed: impl FnOnce(ElevatedError) -> ErrorInfo,
+) -> Result<(u32, Value), ErrorInfo> {
     let mut all: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     // The elevated run's log next to the core's (the helper appends to it,
     // in a folder that must exist)
@@ -89,20 +100,54 @@ pub(crate) fn run_with(
     Ok((code, json.unwrap_or(Value::Null)))
 }
 
-/// Translates the 4 privileged `bluecaster-driver` CLI invocations into a
-/// strictly typed [`win_sys::driver_broker::BrokerRequest`]. Returns `None` for
-/// commands outside the 4-verb broker allowlist (e.g., `remove-cable`, `repair`).
-fn broker_request_from_args(
-    args: &[&str],
-    out_pipe_for_keys: Option<&str>,
-) -> Option<win_sys::driver_broker::BrokerRequest> {
+/// Imports and seals Windows Bluetooth pairing keys into user-scoped DPAPI
+/// (`BCDPAPI1`) strictly via a one-time explicit UAC-elevated (`runas`)
+/// invocation of `bluecaster-driver.exe export-windows-keys`. Never contacts
+/// the `LocalSystem` broker.
+#[allow(dead_code)]
+pub fn export_windows_keys(config: &Path, radio: &str, data_dir: &Path) -> Result<(u32, Value), ErrorInfo> {
+    let radio_str = bt_host::parse_addr(radio)
+        .map(|a| bt_host::addr_str(&a))
+        .ok_or_else(|| err("device.invalid_address", "error.invalid_address_format"))?;
+    let data_dir_str = data_dir.to_string_lossy().into_owned();
+    run_uac_only_with(config, &["export-windows-keys", &radio_str, "--data-dir", &data_dir_str], |e| match e {
+        ElevatedError::Cancelled => err("adapter.uac_cancelled", "error.uac_cancelled"),
+        _ => {
+            tracing::error!("driver helper export-windows-keys: {e}");
+            err("adapter.driver_failed", "error.driver_failed")
+        }
+    })
+}
+
+/// Reads Windows Bluetooth pairing keys strictly via an explicit UAC-elevated
+/// (`runas`) invocation of `bluecaster-driver.exe windows-keys`. Never contacts
+/// the `LocalSystem` broker.
+pub fn read_windows_keys(config: &Path, radio: &str) -> Result<(u32, Value), ErrorInfo> {
+    let radio_str = bt_host::parse_addr(radio)
+        .map(|a| bt_host::addr_str(&a))
+        .ok_or_else(|| err("device.invalid_address", "error.invalid_address_format"))?;
+    run_uac_only_with(config, &["windows-keys", &radio_str], |e| match e {
+        ElevatedError::Cancelled => err("adapter.uac_cancelled", "error.uac_cancelled"),
+        _ => {
+            tracing::error!("driver helper windows-keys: {e}");
+            err("adapter.driver_failed", "error.driver_failed")
+        }
+    })
+}
+
+/// Translates privileged PnP `bluecaster-driver` CLI invocations into the
+/// hardened 5-verb [`win_sys::driver_broker::BrokerRequest`] schema.
+///
+/// Client-supplied `--journal`, `--pin`, and `--previous` arguments are
+/// intentionally dropped because the broker derives `%ProgramData%\BlueCaster\`
+/// paths exclusively server-side. `windows-keys` and `export-windows-keys`
+/// always return `None` (one-time UAC only, never brokered).
+fn broker_request_from_args(args: &[&str]) -> Option<win_sys::driver_broker::BrokerRequest> {
     use win_sys::driver_broker::BrokerRequest;
     let (&cmd, rest) = args.split_first()?;
     match cmd {
         "assign" => {
             let mut instance_id = None;
-            let mut journal_path = None;
-            let mut pin_path = None;
             let mut allow_untested = false;
             let mut allow_experimental = false;
             let mut force_unsupported = false;
@@ -110,12 +155,8 @@ fn broker_request_from_args(
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
-                    "--journal" => {
-                        journal_path = rest.get(i + 1).map(|s| (*s).to_string());
-                        i += 2;
-                    }
-                    "--pin" => {
-                        pin_path = rest.get(i + 1).map(|s| (*s).to_string());
+                    "--journal" | "--pin" => {
+                        // Broker derives %ProgramData%\BlueCaster\ paths server-side.
                         i += 2;
                     }
                     "--allow-untested" => {
@@ -143,8 +184,6 @@ fn broker_request_from_args(
             }
             Some(BrokerRequest::AssignWinUsb {
                 instance_id: instance_id?,
-                journal_path,
-                pin_path,
                 allow_untested,
                 allow_experimental,
                 force_unsupported,
@@ -153,28 +192,17 @@ fn broker_request_from_args(
         }
         "restore" => {
             let mut instance_id = None;
-            let mut previous = None;
             let mut keys_pipe = None;
-            let mut journal_path = None;
-            let mut pin_path = None;
             let mut remove_packages = Vec::new();
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
-                    "--previous" => {
-                        previous = rest.get(i + 1).map(|s| (*s).to_string());
+                    "--previous" | "--journal" | "--pin" => {
+                        // Broker derives previous state & %ProgramData%\BlueCaster\ paths server-side.
                         i += 2;
                     }
                     "--keys-pipe" => {
                         keys_pipe = rest.get(i + 1).map(|s| (*s).to_string());
-                        i += 2;
-                    }
-                    "--journal" => {
-                        journal_path = rest.get(i + 1).map(|s| (*s).to_string());
-                        i += 2;
-                    }
-                    "--pin" => {
-                        pin_path = rest.get(i + 1).map(|s| (*s).to_string());
                         i += 2;
                     }
                     "--remove-package" => {
@@ -190,23 +218,14 @@ fn broker_request_from_args(
                     }
                 }
             }
-            Some(BrokerRequest::RestoreNative {
-                instance_id: instance_id?,
-                previous,
-                keys_pipe,
-                journal_path,
-                pin_path,
-                remove_packages,
-            })
+            Some(BrokerRequest::RestoreNative { instance_id: instance_id?, keys_pipe, remove_packages })
         }
         "restore-dirty" => {
-            let mut journal_path = None;
             let mut dry_run = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
                     "--journal" => {
-                        journal_path = rest.get(i + 1).map(|s| (*s).to_string());
                         i += 2;
                     }
                     "--dry-run" => {
@@ -216,51 +235,22 @@ fn broker_request_from_args(
                     _ => return None,
                 }
             }
-            Some(BrokerRequest::RecoverDirtyJournal { journal_path, dry_run })
-        }
-        "windows-keys" => {
-            let radio = (*rest.first()?).to_string();
-            let out_pipe = out_pipe_for_keys?.to_string();
-            Some(BrokerRequest::ExportKeysToCallerPipe { radio_address: radio, out_pipe })
+            Some(BrokerRequest::RecoverDirtyJournal { dry_run })
         }
         _ => None,
     }
 }
 
-/// Attempts to satisfy a privileged driver verb via the local `LocalSystem`
+/// Attempts to satisfy a privileged PnP verb via the local `LocalSystem`
 /// `BlueCasterDriverBroker` named pipe (Medium-Integrity client path).
 /// Returns `None` if the verb is outside the broker allowlist or the broker
 /// service is not installed/running (allowing transparent fallback).
 fn try_run_via_broker(args: &[&str]) -> Option<(u32, Value)> {
     use win_sys::driver_broker::BrokerClient;
-    let is_keys = args.first().copied() == Some("windows-keys");
-    let rx = if is_keys {
-        match win_sys::secret_pipe::OneShotReceiver::spawn() {
-            Ok(r) => Some(r),
-            Err(e) => {
-                tracing::warn!("driver broker: failed to spawn secret pipe receiver: {e}");
-                return None;
-            }
-        }
-    } else {
-        None
-    };
-    let req = broker_request_from_args(args, rx.as_ref().map(win_sys::secret_pipe::OneShotReceiver::pipe_name))?;
+    let req = broker_request_from_args(args)?;
     match BrokerClient::call_service(&req) {
-        Ok(resp) => {
-            if let Some(receiver) = rx {
-                let mut raw = receiver.finish().unwrap_or_default();
-                let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(resp.result);
-                win_sys::secret_pipe::zeroize_bytes(&mut raw);
-                Some((u32::from(resp.exit_code), parsed))
-            } else {
-                Some((u32::from(resp.exit_code), resp.result))
-            }
-        }
+        Ok(resp) => Some((u32::from(resp.exit_code), resp.result)),
         Err(e) => {
-            if let Some(receiver) = rx {
-                let _ = receiver.finish();
-            }
             tracing::debug!("driver broker unavailable ({e}); falling back to elevated helper");
             None
         }
@@ -920,7 +910,7 @@ pub fn compare_windows_keys(state: &Arc<CoreState>, adapter: &str) -> Result<Val
     let radio = bt_host::parse_addr(adapter)
         .map(|a| bt_host::addr_str(&a))
         .ok_or_else(|| err("device.invalid_address", "error.invalid_address_format"))?;
-    let (code, result) = run(&state.config_dir(), &["windows-keys", &radio])?;
+    let (code, result) = read_windows_keys(&state.config_dir(), &radio)?;
     if code != 0 || result.get("ok").and_then(Value::as_bool) != Some(true) {
         tracing::warn!("keys compared with Windows: helper exit {code}");
         return Err(err("adapter.import_failed", "ipc.error.import_failed"));
@@ -1253,32 +1243,42 @@ mod tests {
     }
 
     #[test]
-    fn broker_request_translation_covers_four_allowlisted_verbs_only() {
+    fn broker_request_translation_covers_allowlisted_verbs_only() {
         use win_sys::driver_broker::BrokerRequest;
-        let a = broker_request_from_args(
-            &["assign", INTEL, "--journal", r"C:\ProgramData\BlueCaster\j.json", "--allow-untested"],
-            None,
-        )
+        let a = broker_request_from_args(&[
+            "assign",
+            INTEL,
+            "--journal",
+            r"C:\ProgramData\BlueCaster\j.json",
+            "--pin",
+            r"C:\ProgramData\BlueCaster\pin.json",
+            "--allow-untested",
+        ])
         .unwrap();
         assert!(matches!(a, BrokerRequest::AssignWinUsb { allow_untested: true, .. }));
 
-        let r = broker_request_from_args(
-            &["restore", INTEL, "--keys-pipe", r"\\.\pipe\BluetoothHiFi-Keys-1-1", "--remove-package", "oem12.inf"],
-            None,
-        )
+        let r = broker_request_from_args(&[
+            "restore",
+            INTEL,
+            "--previous",
+            "@ignored.json",
+            "--keys-pipe",
+            r"\\.\pipe\BluetoothHiFi-Keys-1-1",
+            "--remove-package",
+            "oem12.inf",
+        ])
         .unwrap();
         assert!(matches!(r, BrokerRequest::RestoreNative { .. }));
 
-        let d = broker_request_from_args(&["restore-dirty", "--journal", r"C:\j.json"], None).unwrap();
-        assert!(matches!(d, BrokerRequest::RecoverDirtyJournal { dry_run: false, .. }));
+        let d = broker_request_from_args(&["restore-dirty", "--journal", r"C:\j.json"]).unwrap();
+        assert!(matches!(d, BrokerRequest::RecoverDirtyJournal { dry_run: false }));
 
-        let k =
-            broker_request_from_args(&["windows-keys", "AA:BB:CC:DD:EE:FF"], Some(r"\\.\pipe\BluetoothHiFi-Out-1-1"))
-                .unwrap();
-        assert!(matches!(k, BrokerRequest::ExportKeysToCallerPipe { .. }));
-
-        // Verbs outside the 4-verb allowlist stay None (never forwarded to broker).
-        assert!(broker_request_from_args(&["remove-cable", r"C:\setup.exe"], None).is_none());
-        assert!(broker_request_from_args(&["repair", INTEL, "--action", "restart"], None).is_none());
+        // Key export/read, cable removal, and repair NEVER translate to broker requests (one-time UAC only).
+        assert!(broker_request_from_args(&["windows-keys", "AA:BB:CC:DD:EE:FF"]).is_none());
+        assert!(
+            broker_request_from_args(&["export-windows-keys", "AA:BB:CC:DD:EE:FF", "--data-dir", r"D:\d"]).is_none()
+        );
+        assert!(broker_request_from_args(&["remove-cable", r"C:\setup.exe"]).is_none());
+        assert!(broker_request_from_args(&["repair", INTEL, "--action", "restart"]).is_none());
     }
 }

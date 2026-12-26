@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.0.1] - 2026-12-26
+
+Security hardening release closing two Confused-Deputy privilege-boundary vulnerabilities identified during security audit of the `v2.0.0` `BlueCasterDriverBroker` IPC layer, plus documentation precision updates.
+
+### Security Fixes (Confused-Deputy Closure)
+- **Removed `ExportKeysToCallerPipe` From `BlueCasterDriverBroker` & Added Pipe SQOS (`win_sys::driver_broker`, `win_sys::secret_pipe`, `bluecaster-driver`, `bluecaster-core`):**
+  - Completely removed `BrokerRequest::ExportKeysToCallerPipe` from the IPC schema (`serde(deny_unknown_fields)` rejects any legacy payload). Medium-Integrity callers can no longer ask `LocalSystem` to read `BTHPORT\Parameters\Keys`.
+  - Pairing key import/reading (`export_windows_keys` / `read_windows_keys`) now executes strictly via a one-time, explicit UAC-elevated (`runas`) `bluecaster-driver.exe export-windows-keys` / `windows-keys` invocation sealing keys directly into user-scoped DPAPI (`BCDPAPI1`), while routine streaming reads the DPAPI-sealed files without contacting the broker.
+  - Hardened client-side pipe openings in `win_sys::secret_pipe` (`poke_cancel_client`, `read_pipe`, `write_pipe`) with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` so a privileged writer/reader connecting to a caller-created pipe can never be impersonated.
+- **Removed Client-Supplied Paths & `previous` Metadata (`BrokerRequest` 5-Verb Hardening):**
+  - Removed `journal_path`, `pin_path`, and `previous` fields from `AssignWinUsb`, `RestoreNative`, and `RecoverDirtyJournal` (strictly rejected by `serde(deny_unknown_fields)`).
+  - The broker now derives `driver_takeover_journal.json`, `adapter_pin.json`, and `boot-recovery.log` exclusively server-side via `DriverJournal::system_recovery_dir()` (`%ProgramData%\BlueCaster\`, with NTFS reparse-point checks and `trusted_pin_only = true`), re-enumerates live PnP devices to confirm genuine Bluetooth USB controllers (`verify_broker_pnp_target`), enforces fail-closed `ControllerPolicy` (disallowing all bypass flags for Medium-Integrity callers), and resolves previous native driver state strictly server-side.
+- **Installer User SID Binding, Per-Command Authorization & Negative Tests (`Install-AutoStart.ps1`, `win_sys::driver_broker`):**
+  - `Install-AutoStart.ps1` now persists the installing user's SID into ACL-locked `%ProgramData%\BlueCaster\broker_allowed_sid.txt` (write: `SYSTEM` + `Administrators` only, non-reparse) and syncs optional `adapter_pin.json` into `%ProgramData%\BlueCaster\adapter_pin.json`.
+  - Both the pipe kernel DACL and per-command `authorize_command()` strictly verify caller user SIDs against `broker_allowed_sid.txt` across all 5 verbs (`AssignWinUsb`, `RestoreNative`, `RecoverDirtyJournal`, `GuardBtAudioProfiles`, `ManageVirtualAudioEndpoint`) rather than permitting arbitrary Interactive Users.
+  - Added dedicated negative security unit tests covering `export_keys_to_caller_pipe` JSON rejection, client path/`previous` field rejection, Medium-Integrity non-BT/unverified PnP rejection, and mismatched caller SID rejection (`PermissionDenied` / exit `3`).
+
+### Documentation Precision
+- Updated `docs/security-model.md`, `docs/architecture.md`, `README.md`, `docs/benchmarks.md`, and `Install-AutoStart.ps1` to reflect the hardened 5-verb broker model and accurately label `pipeline/tests/e2e_mock_hci.rs` as **Pipeline Integration Test (Mock-HCI)**.
+
+---
+
 ## [2.0.0] - 2026-12-26
 
 Major low-level systems engineering & privilege-separation release — introducing sub-millisecond hardware clocking, physical RAM pinning, explicit AVX2 SIMD TPDF audio DSP, EDR baseband slot alignment with closed-loop RF telemetry, a zero-allocation Overlapped WinUSB I/O descriptor ring, true Medium-Integrity privilege separation (`BlueCasterDriverBroker`), and a full-stack Mock-HCI drift & chaos integration suite — while preserving **19/24** zero-`unsafe` crates (**16** `#![forbid(unsafe_code)]`) and **100%** backwards compatibility with existing user configs and failover guarantees.
@@ -27,8 +49,8 @@ Major low-level systems engineering & privilege-separation release — introduci
 - **Unprivileged Medium-Integrity `bluecaster-core.exe` (`core::driver`, `Install-AutoStart.ps1`):** `Install-AutoStart.ps1` now installs and starts `BlueCasterDriverBroker` and registers `Bluetooth Hi-Fi Auto-Start` at **`RunLevel Limited` (Medium Integrity / Standard User)**, routing all 6 privileged verbs cleanly over the broker pipe (including MAC-scoped `BTHENUM` post-disconnect profile quarantine and hardware-verified `VBAudioVACWDM` virtual endpoint lifecycle actions) with automatic UAC fallback for local dev runs.
 - **Codec Fallback & UX Anti-Regression Polish (`core::ldac_auto`, `core::stream`, `core::resident`):** Preserved `SBC-XQ` bitpool `38` (`492 kbps` / `93.75 pkt/s` / adaptive floor `33`) under smart `LDAC -> AAC -> SBC-XQ` fallback for SBC-only speakers, preserved per-device `AAC VBR 5` when global audio switches to `LDAC 990`, and removed an unreachable tooltip branch.
 
-### Full-Stack Mock-HCI E2E Verification & Benchmarks
-- **Deterministic Mock-HCI Drift & Chaos Suite (`pipeline/tests/e2e_mock_hci.rs`):** Added end-to-end tests proving 30,000+ bit-exact AVDTP frames (`LDAC 990` `2-DH5`/`3-DH5` + `SBC-XQ` `2-DH5`, zero drops/gaps), 1-hour virtual-clock drift `< 0.1 ms`, AX200 4-slot ACL credit stall congestion + recovery, and simulated USB surprise removal (`ERROR_DEVICE_NOT_CONNECTED = 1167`) + 4-state `DriverJournal` rollback.
+### Pipeline Integration Test (Mock-HCI) Verification & Benchmarks
+- **Deterministic Pipeline Integration Test (Mock-HCI) (`pipeline/tests/e2e_mock_hci.rs`):** Added end-to-end tests proving 30,000+ bit-exact AVDTP frames (`LDAC 990` `2-DH5`/`3-DH5` + `SBC-XQ` `2-DH5`, zero drops/gaps), 1-hour virtual-clock drift `< 0.1 ms`, AX200 4-slot ACL credit stall congestion + recovery, and simulated USB surprise removal (`ERROR_DEVICE_NOT_CONNECTED = 1167`) + 4-state `DriverJournal` rollback.
 - **Extended `--benchmark-json` (`schema_version = 2`):** Now benchmarks AVX2 vs. scalar TPDF DSP throughput, live Windows `HighResTimer` wake jitter percentiles, `VirtualLock` availability, and all three active codecs (`2,428` workspace tests passing, `0` warnings, PE `GUARD_CF` + `DYNAMIC_BASE` + `NX_COMPAT` verified).
 
 ---

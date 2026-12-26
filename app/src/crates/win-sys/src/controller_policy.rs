@@ -455,6 +455,24 @@ impl AdapterPin {
         Some(pin)
     }
 
+    /// Loads an [`AdapterPin`] strictly rejecting NTFS reparse points/junctions
+    /// and propagating corruption or I/O errors (`Ok(None)` ONLY on `NotFound`
+    /// or empty identifier fields). Used by the `LocalSystem` broker on
+    /// server-derived `%ProgramData%\BlueCaster\adapter_pin.json`.
+    pub fn load_no_reparse(path: &Path) -> std::io::Result<Option<Self>> {
+        let text = match crate::fs::read_to_string_no_reparse(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let pin: AdapterPin = serde_json::from_str(text.trim_start_matches('\u{FEFF}'))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if pin.instance_id.is_empty() && pin.vid_pid_prefix.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(pin))
+    }
+
     /// Discovers `config/adapter_pin.json`. When `--workspace <dir>` is
     /// explicitly supplied, resolves strictly `<dir>\config\adapter_pin.json`
     /// without falling back to `current_exe()`, `current_dir()` ancestors, or

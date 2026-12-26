@@ -547,6 +547,9 @@ pub struct AssignOptions {
     /// Explicitly bypass the mandatory `Bluetooth Hi-Fi Boot Recovery` preflight check
     /// (`--skip-recovery-check`). Defaults to `false` (mandatory enforcement).
     pub skip_recovery_check: bool,
+    /// When `true` (set by `LocalSystem` broker paths), NEVER fall back to ambient
+    /// workspace/CWD/env `AdapterPin::discover_for_instance` — trust `pin` ONLY.
+    pub trusted_pin_only: bool,
 }
 
 /// Options controlling [`restore_with_options`].
@@ -554,6 +557,9 @@ pub struct AssignOptions {
 pub struct RestoreOptions {
     pub journal_path: Option<PathBuf>,
     pub pin: Option<AdapterPin>,
+    /// When `true` (set by `LocalSystem` broker paths), NEVER fall back to ambient
+    /// workspace/CWD/env `AdapterPin::discover_for_instance`.
+    pub trusted_pin_only: bool,
 }
 
 /// Puts the device on WinUSB using the default fail-closed policy, any
@@ -565,6 +571,7 @@ pub fn assign_winusb(instance_id: &str) -> Result<AssignOutcome, DriverError> {
         journal_path: DriverJournal::discover_default_path(),
         pin: AdapterPin::discover_for_instance(instance_id),
         skip_recovery_check: false,
+        trusted_pin_only: false,
     };
     assign_winusb_with_options(instance_id, &opts)
 }
@@ -604,7 +611,7 @@ pub fn assign_winusb_with_options(instance_id: &str, opts: &AssignOptions) -> Re
         .pin
         .clone()
         .filter(|p| p.matches_instance(instance_id))
-        .or_else(|| AdapterPin::discover_for_instance(instance_id));
+        .or_else(|| (!opts.trusted_pin_only).then(|| AdapterPin::discover_for_instance(instance_id)).flatten());
 
     let (set, data) = open(instance_id)?;
     // Windows remembers unplugged devices; installing on one would only
@@ -900,6 +907,7 @@ pub fn restore(instance_id: &str, previous: Option<&DriverRecord>) -> Result<Res
     let opts = RestoreOptions {
         journal_path: DriverJournal::discover_default_path(),
         pin: AdapterPin::discover_for_instance(instance_id),
+        trusted_pin_only: false,
     };
     restore_with_options(instance_id, previous, &opts)
 }
@@ -931,7 +939,7 @@ pub fn restore_with_options(
         .clone()
         .filter(|p| p.matches_instance(instance_id))
         .or_else(|| loaded_journal.as_ref().and_then(|j| j.pin.clone()).filter(|p| p.matches_instance(instance_id)))
-        .or_else(|| AdapterPin::discover_for_instance(instance_id));
+        .or_else(|| (!opts.trusted_pin_only).then(|| AdapterPin::discover_for_instance(instance_id)).flatten());
 
     let strict_pin = active_pin.as_ref().is_some_and(AdapterPin::has_strict_driver_pin);
     let refuse_unpinned = active_pin.as_ref().is_some_and(|p| p.refuse_unpinned_fallback);
@@ -1257,6 +1265,17 @@ pub enum DirtyJournalOutcome {
 /// recorded native Bluetooth driver whenever a crash, force-kill, or power loss
 /// left the journal in `PREPARED`, `COMMITTED`, or `RESTORING`.
 pub fn restore_dirty_journal(journal_path: &Path, dry_run: bool) -> Result<DirtyJournalOutcome, DriverError> {
+    restore_dirty_journal_with_options(journal_path, dry_run, false)
+}
+
+/// Inspects `journal_path` and recovers any dirty takeover; when `trusted_pin_only`
+/// is `true` (used by `LocalSystem` broker), only the journal's snapshotted pin
+/// or server-derived `%ProgramData%\BlueCaster\adapter_pin.json` is consulted.
+pub fn restore_dirty_journal_with_options(
+    journal_path: &Path,
+    dry_run: bool,
+    trusted_pin_only: bool,
+) -> Result<DirtyJournalOutcome, DriverError> {
     let entry = DriverJournal::load(journal_path)
         .map_err(|e| DriverError::Journal(format!("cannot read {}: {e}", journal_path.display())))?;
     let Some(entry) = entry else {
@@ -1279,10 +1298,21 @@ pub fn restore_dirty_journal(journal_path: &Path, dry_run: bool) -> Result<Dirty
     if dry_run {
         return Ok(DirtyJournalOutcome::DirtyDryRun { instance_id: entry.instance_id, state: entry.state });
     }
-    let opts = RestoreOptions {
-        journal_path: Some(journal_path.to_path_buf()),
-        pin: entry.pin.clone().or_else(|| AdapterPin::discover_for_instance(&entry.instance_id)),
+    let trusted_pin = if trusted_pin_only {
+        crate::driver_journal::system_adapter_pin_path()
+            .and_then(|p| AdapterPin::load_no_reparse(&p).ok().flatten())
+            .filter(|p| p.matches_instance(&entry.instance_id))
+    } else {
+        None
     };
+    let opts =
+        RestoreOptions {
+            journal_path: Some(journal_path.to_path_buf()),
+            pin: entry.pin.clone().or(trusted_pin).or_else(|| {
+                (!trusted_pin_only).then(|| AdapterPin::discover_for_instance(&entry.instance_id)).flatten()
+            }),
+            trusted_pin_only,
+        };
     let prev = (!entry.previous.inf_name.is_empty()).then_some(&entry.previous);
     let outcome = restore_with_options(&entry.instance_id, prev, &opts)?;
     Ok(DirtyJournalOutcome::Recovered { instance_id: entry.instance_id, prior_state: entry.state, outcome })

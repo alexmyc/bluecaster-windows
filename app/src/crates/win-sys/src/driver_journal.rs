@@ -27,6 +27,12 @@ pub const DEFAULT_JOURNAL_FILE: &str = "driver_takeover_journal.json";
 /// Default `SYSTEM` boot-recovery log filename under `%ProgramData%\BlueCaster\`.
 pub const DEFAULT_BOOT_LOG_FILE: &str = "boot-recovery.log";
 
+/// Trusted ACL-locked adapter pin filename under `%ProgramData%\BlueCaster\`.
+pub const DEFAULT_ADAPTER_PIN_FILE: &str = "adapter_pin.json";
+
+/// Trusted ACL-locked allowed caller SID filename under `%ProgramData%\BlueCaster\`.
+pub const DEFAULT_ALLOWED_SID_FILE: &str = "broker_allowed_sid.txt";
+
 /// Windows standard Bluetooth PnP device setup class GUID (`Bluetooth`).
 const BLUETOOTH_CLASS_GUID: &str = "{E0CBF06C-CD8B-4647-BB8A-263B43F0F974}";
 /// Windows WinUSB / USBDevice PnP setup class GUID (`USBDevice`).
@@ -82,6 +88,16 @@ pub fn system_journal_path() -> Option<PathBuf> {
 /// Canonical `SYSTEM`-trusted boot recovery log path (`%ProgramData%\BlueCaster\boot-recovery.log`).
 pub fn system_boot_log_path() -> Option<PathBuf> {
     system_recovery_dir().map(|d| d.join(DEFAULT_BOOT_LOG_FILE))
+}
+
+/// Canonical `SYSTEM`-trusted adapter pin path (`%ProgramData%\BlueCaster\adapter_pin.json`).
+pub fn system_adapter_pin_path() -> Option<PathBuf> {
+    system_recovery_dir().map(|d| d.join(DEFAULT_ADAPTER_PIN_FILE))
+}
+
+/// Canonical `SYSTEM`-trusted allowed broker caller SID path (`%ProgramData%\BlueCaster\broker_allowed_sid.txt`).
+pub fn system_allowed_sid_path() -> Option<PathBuf> {
+    system_recovery_dir().map(|d| d.join(DEFAULT_ALLOWED_SID_FILE))
 }
 
 /// Validates that `instance_id` is a well-formed Windows USB device instance

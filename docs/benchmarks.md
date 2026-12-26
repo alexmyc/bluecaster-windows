@@ -29,6 +29,7 @@ No unverified claims or synthetic estimates are used in this document; every mea
 4. **Offline Real-Encoder & Packetizer Micro-Benchmark (`offline_codecs`):** Drives the actual production `pipeline::convert` (AVX2 24-bit MSB TPDF `i32` for LDAC 990; AVX2 ±1 LSB 16-bit TPDF `i16` for AAC & SBC-XQ), actual production encoders (`libldac`, `fdk-aac`, safe Rust Bluedroid `codec::sbc`), and actual `pipeline::packetizer::Packetizer` over a deterministic 48 kHz stereo 4-tone harmonic signal (`440 Hz`, `2.2 kHz`, `9.8 kHz`, `16.5 kHz` at `-3 dBFS`, 32 warmup calls + `N` timed calls). Measures per-call latency distribution, real-time single-core CPU load %, packet rate, MTU packing efficiency, wire payload bitrate, and RSS delta across the timed hot loop.
 5. **Live Resident Telemetry (`live_session`):** When `bluecaster-core.exe` is actively running, connects read-only to the user's SDDL-protected IPC pipe (`Snapshot` + `diag.subscribe { link: true }`) and aggregates `LinkSample` / `EncodeLoad` metrics: negotiated codec, bitrate, packet rate, queue depth, packet drops, controller ACL backlog, AVDTP sink delay, RSSI, AFH usable channels, and live encode CPU load.
 6. **Sanitized Handover & Stream-Health Summary (`recent_log_telemetry`):** Aggregates numeric `handover[t3_a2dp_streaming]` stage latencies (`t0->t1` WinUSB switch, `t1->t2` HCI ready, `t2->t3` A2DP streaming) and `stream health` drop/CPU interval counts from local daily logs without copying any identifiers.
+7. **Pipeline Integration Test (Mock-HCI) (`pipeline/tests/e2e_mock_hci.rs`):** Deterministic pipeline, packetizer, and clock-pacer verification (`30,000+` LDAC/SBC-XQ AVDTP frames, 1-hour virtual clock drift, ACL credit congestion coalescing, and simulated surprise-removal rollback).
 
 ---
 
@@ -60,7 +61,7 @@ Measured directly with:
 | Measurement | Test Condition | Measured Result |
 |---|---|---|
 | **Live Windows `HighResTimer` Wake Jitter** | `60` real `5 ms` ticks (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + `< 50 µs` QPC spin-tail, normal CLI priority) | `min 0.0 µs` · **`p50 123.2 µs` (`0.12 ms`)** · `p95 392.2 µs` · `p99 407.7 µs` · `max 464.6 µs` (`avg 149.7 µs`) |
-| **Accelerated 1-Hour Rational Phase-Lock Drift** | `e2e_mock_hci`: `675,000` LDAC packets (`256 / 48,000 s`) & `360,000` `10 ms` rounds under synthetic wakeup jitter | **`< 0.1 ms`** (`0 ns` rational rounding error on `u128` phase anchor) |
+| **Accelerated 1-Hour Rational Phase-Lock Drift** | Pipeline Integration Test (Mock-HCI) (`e2e_mock_hci`): `675,000` LDAC packets (`256 / 48,000 s`) & `360,000` `10 ms` rounds under synthetic wakeup jitter | **`< 0.1 ms`** (`0 ns` rational rounding error on `u128` phase anchor) |
 
 *Note on live final-tick delta:* Because `PhaseLockedPacer` anchors tick `k` to `epoch + k * period` rather than chaining `now + period`, scheduling jitter on tick `k` never accumulates into tick `k + 1` (the `355.2 µs` end-of-run delta reflects single-tick normal-priority Windows scheduler latency on tick 60, not cumulative clock drift).
 

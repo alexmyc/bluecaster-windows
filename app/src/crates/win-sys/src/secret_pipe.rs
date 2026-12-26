@@ -20,8 +20,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
-    PIPE_ACCESS_OUTBOUND, ReadFile, WriteFile,
+    CreateFileW, FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND, ReadFile,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
@@ -179,7 +179,9 @@ fn read_all_handle(h: HANDLE) -> io::Result<Vec<u8>> {
 fn poke_cancel_client(name: &str, outbound_server: bool) {
     let wide_name = wide_str(name);
     let access = if outbound_server { GENERIC_READ.0 } else { GENERIC_WRITE.0 };
-    // SAFETY: `wide_name` is a valid NUL-terminated pipe path.
+    // SAFETY: `wide_name` is a valid NUL-terminated pipe path;
+    // `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` prevents server-side
+    // token impersonation even when a privileged caller connects.
     if let Ok(h) = unsafe {
         CreateFileW(
             PCWSTR(wide_name.as_ptr()),
@@ -187,7 +189,7 @@ fn poke_cancel_client(name: &str, outbound_server: bool) {
             FILE_SHARE_NONE,
             None,
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
             None,
         )
     } && !h.is_invalid()
@@ -338,6 +340,9 @@ impl Drop for OneShotReceiver {
 }
 
 /// Client side: reads the one-shot secret payload from `pipe_name`.
+///
+/// Opens the pipe with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` so a
+/// privileged reader connecting to a caller-created pipe can never be impersonated.
 pub fn read_pipe(pipe_name: &str) -> io::Result<Vec<u8>> {
     if !is_valid_pipe_name(pipe_name) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid secret pipe name"));
@@ -345,7 +350,7 @@ pub fn read_pipe(pipe_name: &str) -> io::Result<Vec<u8>> {
     let wide_name = wide_str(pipe_name);
     // SAFETY: `wide_name` is a valid NUL-terminated pipe path.
     let _ = unsafe { WaitNamedPipeW(PCWSTR(wide_name.as_ptr()), 5_000) };
-    // SAFETY: `wide_name` is a valid NUL-terminated pipe path.
+    // SAFETY: `wide_name` is a valid NUL-terminated pipe path with explicit SQOS.
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide_name.as_ptr()),
@@ -353,7 +358,7 @@ pub fn read_pipe(pipe_name: &str) -> io::Result<Vec<u8>> {
             FILE_SHARE_NONE,
             None,
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
             None,
         )
     }
@@ -363,6 +368,9 @@ pub fn read_pipe(pipe_name: &str) -> io::Result<Vec<u8>> {
 }
 
 /// Client side: writes a one-shot payload to `pipe_name` without touching disk.
+///
+/// Opens the pipe with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` so a
+/// privileged writer connecting to a caller-created pipe can never be impersonated.
 pub fn write_pipe(pipe_name: &str, data: &[u8]) -> io::Result<()> {
     if !is_valid_pipe_name(pipe_name) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid secret pipe name"));
@@ -370,7 +378,7 @@ pub fn write_pipe(pipe_name: &str, data: &[u8]) -> io::Result<()> {
     let wide_name = wide_str(pipe_name);
     // SAFETY: `wide_name` is a valid NUL-terminated pipe path.
     let _ = unsafe { WaitNamedPipeW(PCWSTR(wide_name.as_ptr()), 5_000) };
-    // SAFETY: `wide_name` is a valid NUL-terminated pipe path.
+    // SAFETY: `wide_name` is a valid NUL-terminated pipe path with explicit SQOS.
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide_name.as_ptr()),
@@ -378,7 +386,7 @@ pub fn write_pipe(pipe_name: &str, data: &[u8]) -> io::Result<()> {
             FILE_SHARE_NONE,
             None,
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
             None,
         )
     }

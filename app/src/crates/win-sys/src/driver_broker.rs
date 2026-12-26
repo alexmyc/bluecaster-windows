@@ -2,34 +2,40 @@
 //!
 //! Decouples untrusted over-the-air protocol parsing and audio DSP
 //! (`bluecaster-core.exe` running at **Medium Integrity / Standard User**) from
-//! privileged PnP driver switching (`DiInstallDevice`) and `BTHPORT` key export
+//! privileged PnP driver switching (`DiInstallDevice`), native `BTHENUM` profile
+//! quarantine, and hardware-verified VB-CABLE virtual endpoint lifecycle actions
 //! (`bluecaster-driver.exe broker-service` running as `NT AUTHORITY\LocalSystem`).
 //!
-//! ## Security Properties
-//! 1. **Strict 6-Verb Typed Allowlist (`#[serde(deny_unknown_fields)]`):**
+//! ## Security Properties (`v2.0.1`)
+//! 1. **Strict 5-Verb Typed Allowlist (`#[serde(deny_unknown_fields)]`):**
 //!    Only `AssignWinUsb`, `RestoreNative`, `RecoverDirtyJournal`,
-//!    `ExportKeysToCallerPipe`, `GuardBtAudioProfiles`, and
-//!    `ManageVirtualAudioEndpoint` exist in the wire schema. Arbitrary
-//!    commands, executable paths, shell invocations, arbitrary audio endpoint
-//!    IDs, or non-USB PnP targets are rejected before touching SetupAPI or
-//!    Windows Core Audio.
-//! 2. **Kernel-Verified Caller Identity (`GetNamedPipeClientProcessId` +
-//!    `ImpersonateNamedPipeClient` + `OpenThreadToken`):** Rejects Low-Integrity
-//!    / AppContainer sandboxes and unprivileged Session-0 callers.
-//! 3. **Anti-Pipe-Squatting:** The server creates the first instance with
+//!    `GuardBtAudioProfiles`, and `ManageVirtualAudioEndpoint` exist in the wire
+//!    schema (`ExportKeysToCallerPipe` and all client-supplied `journal_path`,
+//!    `pin_path`, and `previous` fields are removed and strictly rejected by
+//!    `deny_unknown_fields`). `BTHPORT\Parameters\Keys` export always requires
+//!    a one-time explicit UAC-elevated (`runas`) invocation (`export-windows-keys`
+//!    / `windows-keys`) sealing keys directly into user-scoped DPAPI (`BCDPAPI1`).
+//! 2. **Server-Derived `%ProgramData%\BlueCaster\` Paths & Live PnP Verification:**
+//!    The broker derives `driver_takeover_journal.json`, `adapter_pin.json`, and
+//!    `boot-recovery.log` exclusively server-side via `DriverJournal::system_recovery_dir()`
+//!    with full NTFS reparse-point rejection, re-enumerates live PnP devices to
+//!    verify genuine Bluetooth USB controllers (`GUID_DEVCLASS_BLUETOOTH` / `USB`),
+//!    and enforces fail-closed `ControllerPolicy` on Medium-Integrity callers.
+//! 3. **Installer User SID Binding & Per-Command Authorization (`authorize_command`):**
+//!    Authorizes every broker verb individually against the installing user's SID
+//!    persisted in ACL-locked `%ProgramData%\BlueCaster\broker_allowed_sid.txt`
+//!    (falling back to the active console session user SID only when absent in
+//!    unit tests) rather than accepting arbitrary Interactive Users.
+//! 4. **Anti-Pipe-Squatting:** The server creates the first instance with
 //!    `FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_REJECT_REMOTE_CLIENTS` and a
-//!    protected SDDL DACL granting Interactive Users read/write only (omitting
-//!    `FILE_APPEND_DATA` so unprivileged users cannot spawn rogue instances).
-//!    Clients in production verify via `GetSecurityInfo` that the pipe owner SID
-//!    is `NT AUTHORITY\SYSTEM` (`S-1-5-18`) or `BUILTIN\Administrators`
-//!    (`S-1-5-32-544`).
-//! 4. **Zero-Plaintext Secret Isolation:** `ExportKeysToCallerPipe` never returns
-//!    link keys inside the broker JSON response or on disk; it streams keys
-//!    strictly to the caller's one-shot SDDL-restricted memory-only named pipe
-//!    (`win_sys::secret_pipe`).
+//!    protected SDDL DACL granting the bound installing user SID read/write only
+//!    (omitting `FILE_APPEND_DATA`). Clients verify via `GetSecurityInfo` that
+//!    the pipe owner SID is `NT AUTHORITY\SYSTEM` (`S-1-5-18`) or
+//!    `BUILTIN\Administrators` (`S-1-5-32-544`).
 
 use std::io;
 use std::os::windows::io::{BorrowedHandle, RawHandle};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -49,19 +55,22 @@ use windows::Win32::System::Pipes::{
 };
 use windows::core::PCWSTR;
 
-use crate::driver_journal::validate_usb_bluetooth_instance_id;
+use crate::controller_policy::{SupportLevel, TakeoverPolicy, classify_vid_pid};
+use crate::driver::DriverKind;
+use crate::driver_journal::{system_allowed_sid_path, validate_usb_bluetooth_instance_id};
 use crate::pipe_peer::{
     ADMINISTRATORS_SID, ClientIdentity, INTEGRITY_HIGH, INTEGRITY_MEDIUM, SYSTEM_SID, active_console_session,
     client_identity, server_process,
 };
 use crate::secret_pipe::is_valid_pipe_name;
+use crate::usb_adapters::UsbDevice;
 
 /// Windows SCM service name for the minimal privileged PnP driver broker.
 pub const BROKER_SERVICE_NAME: &str = "BlueCasterDriverBroker";
 /// Display name shown in `services.msc`.
 pub const BROKER_SERVICE_DISPLAY: &str = "BlueCaster Privileged Driver Broker";
 /// Service description shown in `services.msc`.
-pub const BROKER_SERVICE_DESCRIPTION: &str = "Minimal LocalSystem PnP & virtual-audio broker allowing Medium-Integrity BlueCaster to switch/restore USB Bluetooth drivers, guard BTHENUM audio profiles, and manage the VB-CABLE virtual endpoint via a strict 6-verb allowlist.";
+pub const BROKER_SERVICE_DESCRIPTION: &str = "Minimal LocalSystem PnP & virtual-audio broker allowing Medium-Integrity BlueCaster to switch/restore verified USB Bluetooth drivers, guard BTHENUM audio profiles, and manage the VB-CABLE virtual endpoint via a strict 5-verb allowlist with server-derived %ProgramData% paths and installer SID binding.";
 
 /// Canonical local-only named pipe served by `BlueCasterDriverBroker`.
 pub const BROKER_PIPE_NAME: &str = r"\\.\pipe\BlueCaster-DriverBroker-v1";
@@ -72,10 +81,16 @@ pub const MAX_BROKER_FRAME_BYTES: usize = 256 * 1024;
 /// Pipe kernel buffer size (64 KiB).
 const BROKER_PIPE_BUF_BYTES: u32 = 64 * 1024;
 
-/// Interactive-user client access mask: read + write data + write attributes,
-/// intentionally omitting `FILE_APPEND_DATA` (which would allow creating new
-/// pipe instances). Matches `win_sys::pipe_peer::CLIENT_ACCESS`.
+/// Client access mask: read + write data + write attributes, intentionally
+/// omitting `FILE_APPEND_DATA` (which would allow creating new pipe instances).
 const CLIENT_ACCESS: u32 = 0x0012_019B;
+
+/// Windows standard Bluetooth PnP device setup class GUID (`Bluetooth`).
+const BLUETOOTH_CLASS_GUID: &str = "{E0CBF06C-CD8B-4647-BB8A-263B43F0F974}";
+/// Windows WinUSB / USBDevice PnP setup class GUID (`USBDevice`).
+const USB_DEVICE_CLASS_GUID: &str = "{88BAE032-5A81-49F0-BC3D-A4FF138216D6}";
+/// Windows USB controller/hub PnP setup class GUID (`USB`).
+const USB_CLASS_GUID: &str = "{36FC9E60-C465-11CF-8056-444553540000}";
 
 /// Strictly scoped virtual playback endpoint operations accepted by
 /// `BlueCasterDriverBroker`. The broker NEVER accepts arbitrary audio endpoint
@@ -100,18 +115,21 @@ pub enum VirtualAudioAction {
     DeactivateCable16chForIdle {},
 }
 
-/// Strict 6-verb typed RPC allowlist accepted by `BlueCasterDriverBroker`.
+/// Strict 5-verb typed RPC allowlist accepted by `BlueCasterDriverBroker`.
+///
+/// Client-supplied `journal_path`, `pin_path`, and `previous` fields are
+/// intentionally absent (rejected by `#[serde(deny_unknown_fields)]`): the
+/// server derives `%ProgramData%\BlueCaster\` paths exclusively itself, never
+/// reads `BTHPORT\Parameters\Keys` for unprivileged callers, and never takes
+/// filesystem paths or arbitrary endpoint IDs from the IPC client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verb", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrokerRequest {
     /// Switch a validated USB Bluetooth adapter to inbox `winusb.inf` after
-    /// persisting a durable 4-state `DriverJournal` snapshot.
+    /// persisting a durable 4-state `DriverJournal` snapshot under
+    /// `%ProgramData%\BlueCaster\`.
     AssignWinUsb {
         instance_id: String,
-        #[serde(default)]
-        journal_path: Option<String>,
-        #[serde(default)]
-        pin_path: Option<String>,
         #[serde(default)]
         allow_untested: bool,
         #[serde(default)]
@@ -122,34 +140,21 @@ pub enum BrokerRequest {
         skip_recovery_check: bool,
     },
     /// Restore a validated USB Bluetooth adapter from `WinUSB` back to its
-    /// recorded / pinned native Bluetooth driver (optionally consuming keys
-    /// from the caller's one-shot memory-only `--keys-pipe`).
+    /// server-recorded / pinned native Bluetooth driver (optionally consuming
+    /// keys from the caller's one-shot memory-only `--keys-pipe`).
     RestoreNative {
         instance_id: String,
         #[serde(default)]
-        previous: Option<String>,
-        #[serde(default)]
         keys_pipe: Option<String>,
-        #[serde(default)]
-        journal_path: Option<String>,
-        #[serde(default)]
-        pin_path: Option<String>,
         #[serde(default)]
         remove_packages: Vec<String>,
     },
     /// Inspect and recover any dirty (`PREPARED`/`COMMITTED`/`RESTORING`) WAL
-    /// driver journal back to native Bluetooth.
+    /// driver journal under `%ProgramData%\BlueCaster\` back to native Bluetooth.
     RecoverDirtyJournal {
-        #[serde(default)]
-        journal_path: Option<String>,
         #[serde(default)]
         dry_run: bool,
     },
-    /// Read Windows `BTHPORT\Parameters\Keys\<radio>` in memory and stream the
-    /// result strictly over the caller's SDDL-protected memory-only pipe
-    /// (`win_sys::secret_pipe`). Never writes plaintext keys to disk or returns
-    /// key material inside the broker response envelope.
-    ExportKeysToCallerPipe { radio_address: String, out_pipe: String },
     /// Temporarily disable (`disable = true`) or re-enable (`disable = false`)
     /// ONLY the 4 hardcoded Windows `BTHENUM` Classic audio/AVRCP/HFP service
     /// profiles (`110B`, `110C`, `110E`, `111E`) for the validated Bluetooth
@@ -167,7 +172,8 @@ pub enum BrokerRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrokerResponse {
     /// Matches `bluecaster-driver.exe` exit codes (`0` = OK, `1` = FAILED,
-    /// `2` = USAGE/REJECTED, `3` = NOT_ELEVATED, `4` = NO_DEVICE, `5` = UNVERIFIED).
+    /// `2` = USAGE/REJECTED, `3` = NOT_ELEVATED / PERMISSION_DENIED,
+    /// `4` = NO_DEVICE, `5` = UNVERIFIED).
     pub exit_code: u8,
     /// Structured JSON payload matching `bluecaster-driver.exe` output schema.
     pub result: Value,
@@ -184,17 +190,17 @@ impl BrokerResponse {
             }),
         }
     }
-}
 
-fn validate_optional_path(label: &str, opt: Option<&str>) -> Result<(), String> {
-    let Some(p) = opt else { return Ok(()) };
-    if p.is_empty() || p.len() > 260 {
-        return Err(format!("{label} path length invalid ({})", p.len()));
+    pub fn permission_denied(reason: &str) -> Self {
+        Self {
+            exit_code: 3,
+            result: serde_json::json!({
+                "ok": false,
+                "error": { "kind": "permission_denied", "message": reason },
+                "exit_code": 3,
+            }),
+        }
     }
-    if p.contains('\0') || p.contains("..") {
-        return Err(format!("{label} contains disallowed path traversal or NUL byte"));
-    }
-    Ok(())
 }
 
 fn is_valid_mac_address(s: &str) -> bool {
@@ -234,7 +240,6 @@ impl BrokerRequest {
             Self::AssignWinUsb { .. } => "assign_win_usb",
             Self::RestoreNative { .. } => "restore_native",
             Self::RecoverDirtyJournal { .. } => "recover_dirty_journal",
-            Self::ExportKeysToCallerPipe { .. } => "export_keys_to_caller_pipe",
             Self::GuardBtAudioProfiles { .. } => "guard_bt_audio_profiles",
             Self::ManageVirtualAudioEndpoint { .. } => "manage_virtual_audio_endpoint",
         }
@@ -244,26 +249,14 @@ impl BrokerRequest {
     /// or registry call executes.
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            Self::AssignWinUsb { instance_id, journal_path, pin_path, .. } => {
+            Self::AssignWinUsb { instance_id, .. } => validate_usb_bluetooth_instance_id(instance_id),
+            Self::RestoreNative { instance_id, keys_pipe, remove_packages } => {
                 validate_usb_bluetooth_instance_id(instance_id)?;
-                validate_optional_path("journal_path", journal_path.as_deref())?;
-                validate_optional_path("pin_path", pin_path.as_deref())?;
-                Ok(())
-            }
-            Self::RestoreNative { instance_id, previous, keys_pipe, journal_path, pin_path, remove_packages } => {
-                validate_usb_bluetooth_instance_id(instance_id)?;
-                if let Some(prev) = previous.as_deref()
-                    && (prev.len() > 64 * 1024 || prev.contains('\0'))
-                {
-                    return Err("previous driver record exceeds limit or contains NUL".into());
-                }
                 if let Some(pipe) = keys_pipe.as_deref()
                     && !is_valid_pipe_name(pipe)
                 {
                     return Err("keys_pipe must target a valid BluetoothHiFi secret pipe".into());
                 }
-                validate_optional_path("journal_path", journal_path.as_deref())?;
-                validate_optional_path("pin_path", pin_path.as_deref())?;
                 if remove_packages.len() > 16 {
                     return Err("too many remove_packages entries".into());
                 }
@@ -274,19 +267,7 @@ impl BrokerRequest {
                 }
                 Ok(())
             }
-            Self::RecoverDirtyJournal { journal_path, .. } => {
-                validate_optional_path("journal_path", journal_path.as_deref())?;
-                Ok(())
-            }
-            Self::ExportKeysToCallerPipe { radio_address, out_pipe } => {
-                if !is_valid_mac_address(radio_address) {
-                    return Err("invalid radio_address MAC format".into());
-                }
-                if !is_valid_pipe_name(out_pipe) {
-                    return Err("out_pipe must target a valid BluetoothHiFi secret pipe".into());
-                }
-                Ok(())
-            }
+            Self::RecoverDirtyJournal { .. } => Ok(()),
             Self::GuardBtAudioProfiles { mac, .. } => {
                 if !is_valid_mac_or_hex(mac) {
                     return Err("invalid Bluetooth MAC format for BTHENUM audio profile guard".into());
@@ -303,14 +284,17 @@ impl BrokerRequest {
     }
 
     /// Defense-in-depth privilege clamp applied when the authenticated caller
-    /// is unprivileged (`integrity < INTEGRITY_HIGH`): strips danger override
-    /// flags (`allow_experimental`, `force_unsupported`, `skip_recovery_check`)
-    /// so a Medium-Integrity compromise can never force-switch an unsupported
-    /// controller or bypass the `SYSTEM` Boot Recovery preflight.
+    /// is unprivileged (`integrity < INTEGRITY_HIGH`): clears ALL bypass
+    /// overrides (`allow_untested`, `allow_experimental`, `force_unsupported`,
+    /// `skip_recovery_check`) so a Medium-Integrity caller can NEVER switch
+    /// untested/experimental/unknown controllers or skip Boot Recovery.
     pub fn clamp_for_caller(&mut self, caller: &ClientIdentity) {
-        if caller.integrity < INTEGRITY_HIGH
-            && let Self::AssignWinUsb { allow_experimental, force_unsupported, skip_recovery_check, .. } = self
+        if (!caller.elevated && caller.integrity < INTEGRITY_HIGH)
+            && let Self::AssignWinUsb {
+                allow_untested, allow_experimental, force_unsupported, skip_recovery_check, ..
+            } = self
         {
+            *allow_untested = false;
             *allow_experimental = false;
             *force_unsupported = false;
             *skip_recovery_check = false;
@@ -318,42 +302,242 @@ impl BrokerRequest {
     }
 }
 
-/// Evaluates whether the kernel-verified pipe client identity is authorized to
-/// invoke the privileged driver broker.
-///
-/// - Always rejects Low-Integrity / AppContainer / Untrusted callers (`integrity < INTEGRITY_MEDIUM`).
-/// - Always allows `SYSTEM` and elevated (`High`/`System`) callers.
-/// - When `require_console_session` is true (production SCM service), allows
-///   Medium-Integrity callers ONLY from an interactive user session (`session_id != 0`)
-///   matching the active physical console session (when one is attached).
-pub fn authorize_caller(
-    caller: &ClientIdentity,
-    require_console_session: bool,
-    active_console: Option<u32>,
-) -> Result<(), String> {
-    if caller.integrity < INTEGRITY_MEDIUM {
-        return Err(format!(
-            "refusing Low/Untrusted integrity caller pid={} integrity=0x{:x}",
-            caller.pid, caller.integrity
+/// Policy describing how the installer-pinned user SID was resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowedSidPolicy<'a> {
+    /// Installer-persisted SID read strictly from non-reparse
+    /// `%ProgramData%\BlueCaster\broker_allowed_sid.txt`.
+    PinnedSid(&'a str),
+    /// Active console session user SID fallback used ONLY when the SID file is
+    /// absent in isolated unit tests (`!require_console_session` or `cfg!(test)`).
+    ConsoleFallbackSid(&'a str),
+    /// Production fail-closed state when `broker_allowed_sid.txt` is missing,
+    /// corrupt, or a reparse point.
+    MissingRequiredSid(&'a str),
+}
+
+/// Validates syntactic format of a canonical Windows SID string (`S-1-...`).
+pub fn is_valid_windows_sid(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.len() < 7 || trimmed.len() > 128 || !trimmed.starts_with("S-1-") {
+        return false;
+    }
+    trimmed[4..].split('-').all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Reads the ACL-locked installer user SID file without following symlinks or
+/// NTFS junctions. Returns `Ok(None)` strictly on `ErrorKind::NotFound`.
+pub fn load_allowed_user_sid(path: &Path) -> io::Result<Option<String>> {
+    let text = match crate::fs::read_to_string_no_reparse(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let trimmed = text.trim_start_matches('\u{FEFF}').trim().to_string();
+    if !is_valid_windows_sid(&trimmed) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid Windows SID inside {}", path.display()),
         ));
     }
-    if caller.elevated || caller.integrity >= INTEGRITY_HIGH || caller.user_sid == SYSTEM_SID {
+    Ok(Some(trimmed))
+}
+
+/// Enforces per-command authorization (`authorize_command` + explicit SID and
+/// session binding) for every remaining broker verb (`AssignWinUsb`,
+/// `RestoreNative`, `RecoverDirtyJournal`, `GuardBtAudioProfiles`,
+/// `ManageVirtualAudioEndpoint`).
+pub fn authorize_command_with_policy(
+    caller: &ClientIdentity,
+    req: &BrokerRequest,
+    require_console_session: bool,
+    active_console: Option<u32>,
+    allowed_sid: AllowedSidPolicy<'_>,
+) -> io::Result<()> {
+    req.validate().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+    if caller.integrity < INTEGRITY_MEDIUM {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing Low/Untrusted integrity caller pid={} integrity=0x{:x}", caller.pid, caller.integrity),
+        ));
+    }
+    if caller.user_sid == SYSTEM_SID {
         return Ok(());
     }
-    if require_console_session {
+
+    match allowed_sid {
+        AllowedSidPolicy::PinnedSid(expected_sid) | AllowedSidPolicy::ConsoleFallbackSid(expected_sid) => {
+            if !caller.user_sid.eq_ignore_ascii_case(expected_sid) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing unauthorized user SID '{}' for {} (expected '{}')",
+                        caller.user_sid,
+                        req.verb_name(),
+                        expected_sid
+                    ),
+                ));
+            }
+        }
+        AllowedSidPolicy::MissingRequiredSid(reason) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing {} without verified allowed SID: {reason}", req.verb_name()),
+            ));
+        }
+    }
+
+    let is_elevated_admin = caller.elevated || caller.integrity >= INTEGRITY_HIGH;
+    if !is_elevated_admin && require_console_session {
         if caller.session_id == 0 {
-            return Err(format!("refusing unprivileged Session-0 caller pid={}", caller.pid));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing unprivileged Session-0 caller pid={}", caller.pid),
+            ));
         }
         if let Some(console) = active_console
             && caller.session_id != console
         {
-            return Err(format!(
-                "refusing non-console session caller pid={} session={} active_console={console}",
-                caller.pid, caller.session_id
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing non-console session caller pid={} session={} active_console={console}",
+                    caller.pid, caller.session_id
+                ),
             ));
         }
     }
-    Ok(())
+
+    match req {
+        BrokerRequest::AssignWinUsb {
+            allow_untested,
+            allow_experimental,
+            force_unsupported,
+            skip_recovery_check,
+            ..
+        } => {
+            if !is_elevated_admin
+                && (*allow_untested || *allow_experimental || *force_unsupported || *skip_recovery_check)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Medium-Integrity callers cannot request ControllerPolicy or recovery bypass flags",
+                ));
+            }
+            Ok(())
+        }
+        BrokerRequest::RestoreNative { .. }
+        | BrokerRequest::RecoverDirtyJournal { .. }
+        | BrokerRequest::GuardBtAudioProfiles { .. }
+        | BrokerRequest::ManageVirtualAudioEndpoint { .. } => Ok(()),
+    }
+}
+
+/// Convenience production entry point for per-command authorization using
+/// server-derived `%ProgramData%\BlueCaster\broker_allowed_sid.txt`.
+pub fn authorize_command(caller: &ClientIdentity, req: &BrokerRequest) -> io::Result<()> {
+    let active_console = active_console_session();
+    let fallback_sid = crate::pipe::current_user_sid().ok();
+    let loaded_sid = system_allowed_sid_path().map(|p| load_allowed_user_sid(&p));
+    match loaded_sid {
+        Some(Ok(Some(sid))) => {
+            authorize_command_with_policy(caller, req, true, active_console, AllowedSidPolicy::PinnedSid(&sid))
+        }
+        Some(Ok(None)) if cfg!(test) => match fallback_sid.as_deref() {
+            Some(sid) => authorize_command_with_policy(
+                caller,
+                req,
+                false,
+                active_console,
+                AllowedSidPolicy::ConsoleFallbackSid(sid),
+            ),
+            None => authorize_command_with_policy(
+                caller,
+                req,
+                false,
+                active_console,
+                AllowedSidPolicy::MissingRequiredSid("no current user SID available"),
+            ),
+        },
+        Some(Ok(None)) => authorize_command_with_policy(
+            caller,
+            req,
+            true,
+            active_console,
+            AllowedSidPolicy::MissingRequiredSid(
+                "broker_allowed_sid.txt not present in %ProgramData%\\BlueCaster\\; run Install-AutoStart.ps1 as Administrator",
+            ),
+        ),
+        Some(Err(e)) => authorize_command_with_policy(
+            caller,
+            req,
+            true,
+            active_console,
+            AllowedSidPolicy::MissingRequiredSid(&format!("failed to read broker_allowed_sid.txt: {e}")),
+        ),
+        None => authorize_command_with_policy(
+            caller,
+            req,
+            true,
+            active_console,
+            AllowedSidPolicy::MissingRequiredSid("cannot resolve %ProgramData%\\BlueCaster\\ directory"),
+        ),
+    }
+}
+
+/// Server-side live PnP enumeration + fail-closed `ControllerPolicy` guard.
+///
+/// Re-verifies `instance_id` against live enumerated `UsbDevice`s so a
+/// Medium-Integrity caller can never switch non-Bluetooth USB hardware
+/// (docks, hubs, storage, HID) or bypass `ControllerPolicy` checks.
+pub fn verify_broker_pnp_target(
+    instance_id: &str,
+    live_devices: &[UsbDevice],
+    caller: &ClientIdentity,
+    requested_policy: TakeoverPolicy,
+    for_assign: bool,
+    dirty_journal_instance: Option<&str>,
+) -> Result<(), String> {
+    validate_usb_bluetooth_instance_id(instance_id)?;
+
+    let is_privileged = caller.elevated || caller.integrity >= INTEGRITY_HIGH || caller.user_sid == SYSTEM_SID;
+    let effective_policy = if is_privileged { requested_policy } else { TakeoverPolicy::fail_closed() };
+
+    if let Some(dev) = live_devices.iter().find(|d| d.instance_id.eq_ignore_ascii_case(instance_id)) {
+        let class_guid = dev.driver.class_guid.trim();
+        if !class_guid.is_empty()
+            && !class_guid.eq_ignore_ascii_case(BLUETOOTH_CLASS_GUID)
+            && !class_guid.eq_ignore_ascii_case(USB_DEVICE_CLASS_GUID)
+            && !class_guid.eq_ignore_ascii_case(USB_CLASS_GUID)
+        {
+            return Err(format!("refusing PnP target {instance_id} with non-Bluetooth/USB setup class '{class_guid}'"));
+        }
+        if dev.other_class() || dev.vendor_function() {
+            return Err(format!("refusing non-Bluetooth USB device class on {instance_id}"));
+        }
+        let class = classify_vid_pid(dev.vid, dev.pid);
+        let is_genuine_bt = dev.says_bluetooth()
+            || (dev.driver_kind == DriverKind::WinUsb && !matches!(class.level, SupportLevel::Unknown));
+        if !is_genuine_bt {
+            return Err(format!(
+                "refusing USB device {instance_id} ({:04X}:{:04X}) without verified Bluetooth interface/class",
+                dev.vid, dev.pid
+            ));
+        }
+        if for_assign {
+            effective_policy.evaluate(&class)?;
+        } else if effective_policy.evaluate(&class).is_err()
+            && !dirty_journal_instance.is_some_and(|j| j.eq_ignore_ascii_case(instance_id))
+        {
+            return Err(format!("refusing restore of unverified adapter {instance_id} without matching dirty journal"));
+        }
+        Ok(())
+    } else if !for_assign && dirty_journal_instance.is_some_and(|j| j.eq_ignore_ascii_case(instance_id)) {
+        Ok(())
+    } else {
+        Err(format!("target Bluetooth controller {instance_id} is not present in live PnP enumeration"))
+    }
 }
 
 fn wide_str(s: &str) -> Vec<u16> {
@@ -436,11 +620,14 @@ fn read_frame(h: HANDLE) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn create_broker_pipe_instance(name: &str, first: bool) -> io::Result<OwnedPipe> {
+fn create_broker_pipe_instance(name: &str, first: bool, allowed_sid: Option<&str>) -> io::Result<OwnedPipe> {
     let own = crate::pipe::current_user_sid()?;
-    // Protected DACL: SYSTEM, Administrators, own user SID get Generic All;
-    // Interactive Users get read + write ONLY (no FILE_APPEND_DATA instance creation).
-    let sddl = wide_str(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{own})(A;;0x{CLIENT_ACCESS:x};;;IU)"));
+    // Protected DACL: SYSTEM, Administrators, and own process SID get Generic All.
+    // When installer SID binding is configured (`allowed_sid`), grant read + write
+    // ONLY (no FILE_APPEND_DATA) strictly to that specific user SID rather than
+    // accepting arbitrary Interactive Users (`IU`).
+    let client_ace = allowed_sid.map(|sid| format!("(A;;0x{CLIENT_ACCESS:x};;;{sid})")).unwrap_or_default();
+    let sddl = wide_str(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{own}){client_ace}"));
     let mut sd = PSECURITY_DESCRIPTOR::default();
     // SAFETY: `sddl` is NUL-terminated; `sd` receives a LocalAlloc'd descriptor freed below.
     unsafe {
@@ -507,14 +694,29 @@ pub struct BrokerServer {
     pipe_name: String,
     pipe: OwnedPipe,
     require_console_session: bool,
+    allowed_sid_path: Option<PathBuf>,
 }
 
 impl BrokerServer {
     /// Creates the first exclusive instance of `pipe_name` (fails if another
-    /// process already owns the pipe name).
+    /// process already owns the pipe name). When `require_console_session` is
+    /// true (SCM service), binds the pipe DACL & per-command verifier to
+    /// `%ProgramData%\BlueCaster\broker_allowed_sid.txt`.
     pub fn bind(pipe_name: &str, require_console_session: bool) -> io::Result<Self> {
-        let pipe = create_broker_pipe_instance(pipe_name, true)?;
-        Ok(Self { pipe_name: pipe_name.to_string(), pipe, require_console_session })
+        let sid_path = require_console_session.then(system_allowed_sid_path).flatten();
+        Self::bind_with_allowed_sid_path(pipe_name, require_console_session, sid_path)
+    }
+
+    /// Creates a broker pipe server bound explicitly to `allowed_sid_path`
+    /// (used in unit tests to verify fail-closed installer SID enforcement).
+    pub fn bind_with_allowed_sid_path(
+        pipe_name: &str,
+        require_console_session: bool,
+        allowed_sid_path: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        let dacl_sid = allowed_sid_path.as_deref().and_then(|p| load_allowed_user_sid(p).ok().flatten());
+        let pipe = create_broker_pipe_instance(pipe_name, true, dacl_sid.as_deref())?;
+        Ok(Self { pipe_name: pipe_name.to_string(), pipe, require_console_session, allowed_sid_path })
     }
 
     pub fn pipe_name(&self) -> &str {
@@ -550,47 +752,120 @@ impl BrokerServer {
             Ok(raw) => {
                 // Windows permits `ImpersonateNamedPipeClient` strictly after the first read.
                 match client_identity(self.pipe.as_borrowed()) {
-                    Ok(caller) => {
-                        let console = active_console_session();
-                        if let Err(reason) = authorize_caller(&caller, self.require_console_session, console) {
-                            tracing::warn!("driver-broker: {reason}");
-                            BrokerResponse::rejected(&reason)
-                        } else {
-                            match serde_json::from_slice::<BrokerRequest>(&raw) {
-                                Ok(mut req) => {
-                                    req.clamp_for_caller(&caller);
-                                    if let Err(reason) = req.validate() {
-                                        tracing::warn!(
-                                            "driver-broker: rejected {} from pid={}: {reason}",
-                                            req.verb_name(),
-                                            caller.pid
-                                        );
+                    Ok(caller) => match serde_json::from_slice::<BrokerRequest>(&raw) {
+                        Ok(mut req) => {
+                            if let Err(reason) = req.validate() {
+                                tracing::warn!(
+                                    "driver-broker: rejected {} from pid={}: {reason}",
+                                    req.verb_name(),
+                                    caller.pid
+                                );
+                                BrokerResponse::rejected(&reason)
+                            } else {
+                                let console = active_console_session();
+                                let fallback_sid = crate::pipe::current_user_sid().ok();
+                                let auth_res = match self.allowed_sid_path.as_deref() {
+                                    Some(p) => match load_allowed_user_sid(p) {
+                                        Ok(Some(sid)) => authorize_command_with_policy(
+                                            &caller,
+                                            &req,
+                                            self.require_console_session,
+                                            console,
+                                            AllowedSidPolicy::PinnedSid(&sid),
+                                        ),
+                                        Ok(None) if cfg!(test) && !self.require_console_session => {
+                                            match fallback_sid.as_deref() {
+                                                Some(sid) => authorize_command_with_policy(
+                                                    &caller,
+                                                    &req,
+                                                    false,
+                                                    console,
+                                                    AllowedSidPolicy::ConsoleFallbackSid(sid),
+                                                ),
+                                                None => authorize_command_with_policy(
+                                                    &caller,
+                                                    &req,
+                                                    false,
+                                                    console,
+                                                    AllowedSidPolicy::MissingRequiredSid(
+                                                        "no fallback console SID available",
+                                                    ),
+                                                ),
+                                            }
+                                        }
+                                        Ok(None) => authorize_command_with_policy(
+                                            &caller,
+                                            &req,
+                                            self.require_console_session,
+                                            console,
+                                            AllowedSidPolicy::MissingRequiredSid(
+                                                "broker_allowed_sid.txt is missing; run Install-AutoStart.ps1 as Administrator",
+                                            ),
+                                        ),
+                                        Err(e) => authorize_command_with_policy(
+                                            &caller,
+                                            &req,
+                                            self.require_console_session,
+                                            console,
+                                            AllowedSidPolicy::MissingRequiredSid(&format!(
+                                                "cannot read broker_allowed_sid.txt: {e}"
+                                            )),
+                                        ),
+                                    },
+                                    None => match fallback_sid.as_deref() {
+                                        Some(sid) => authorize_command_with_policy(
+                                            &caller,
+                                            &req,
+                                            self.require_console_session,
+                                            console,
+                                            AllowedSidPolicy::ConsoleFallbackSid(sid),
+                                        ),
+                                        None => authorize_command_with_policy(
+                                            &caller,
+                                            &req,
+                                            self.require_console_session,
+                                            console,
+                                            AllowedSidPolicy::MissingRequiredSid("no fallback console SID available"),
+                                        ),
+                                    },
+                                };
+                                if let Err(e) = auth_res {
+                                    let reason = e.to_string();
+                                    tracing::warn!(
+                                        "driver-broker: denied {} from pid={}: {reason}",
+                                        req.verb_name(),
+                                        caller.pid
+                                    );
+                                    if e.kind() == io::ErrorKind::InvalidInput {
                                         BrokerResponse::rejected(&reason)
                                     } else {
-                                        let image_name = caller
-                                            .image
-                                            .as_deref()
-                                            .and_then(|p| p.file_name())
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or("<unknown>");
-                                        tracing::info!(
-                                            "driver-broker: authorized {} from pid={} session={} integrity=0x{:x} image={image_name}",
-                                            req.verb_name(),
-                                            caller.pid,
-                                            caller.session_id,
-                                            caller.integrity
-                                        );
-                                        handler(&caller, req)
+                                        BrokerResponse::permission_denied(&reason)
                                     }
-                                }
-                                Err(e) => {
-                                    let reason = format!("malformed or disallowed broker request: {e}");
-                                    tracing::warn!("driver-broker: pid={} {reason}", caller.pid);
-                                    BrokerResponse::rejected(&reason)
+                                } else {
+                                    req.clamp_for_caller(&caller);
+                                    let image_name = caller
+                                        .image
+                                        .as_deref()
+                                        .and_then(|p| p.file_name())
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("<unknown>");
+                                    tracing::info!(
+                                        "driver-broker: authorized {} from pid={} session={} integrity=0x{:x} image={image_name}",
+                                        req.verb_name(),
+                                        caller.pid,
+                                        caller.session_id,
+                                        caller.integrity
+                                    );
+                                    handler(&caller, req)
                                 }
                             }
                         }
-                    }
+                        Err(e) => {
+                            let reason = format!("malformed or disallowed broker request: {e}");
+                            tracing::warn!("driver-broker: pid={} {reason}", caller.pid);
+                            BrokerResponse::rejected(&reason)
+                        }
+                    },
                     Err(e) => {
                         let reason = format!("cannot verify pipe caller identity: {e}");
                         tracing::warn!("driver-broker: {reason}");
@@ -634,7 +909,7 @@ impl BrokerServer {
 }
 
 /// Synchronous client used by Medium-Integrity `bluecaster-core.exe` to issue
-/// validated 4-verb RPCs to `BlueCasterDriverBroker`.
+/// validated 5-verb RPCs to `BlueCasterDriverBroker`.
 pub struct BrokerClient;
 
 impl BrokerClient {
@@ -702,14 +977,15 @@ impl BrokerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device_health::DevNodeStatus;
+    use crate::driver::DriverInfo;
+    use crate::usb_adapters::UsbClass;
 
     #[test]
-    fn broker_request_validation_enforces_strict_four_verb_allowlist() {
-        // Valid 4 verbs pass validation.
+    fn broker_request_validation_enforces_strict_five_verb_allowlist() {
+        // Valid 5 verbs pass validation.
         let assign = BrokerRequest::AssignWinUsb {
             instance_id: r"USB\VID_8087&PID_0029\TEST_INSTANCE_01".into(),
-            journal_path: None,
-            pin_path: None,
             allow_untested: false,
             allow_experimental: false,
             force_unsupported: false,
@@ -719,22 +995,13 @@ mod tests {
 
         let restore = BrokerRequest::RestoreNative {
             instance_id: r"USB\VID_8087&PID_0029\TEST_INSTANCE_01".into(),
-            previous: None,
             keys_pipe: Some(r"\\.\pipe\BluetoothHiFi-Keys-1234-abcdef0123456789".into()),
-            journal_path: None,
-            pin_path: None,
             remove_packages: vec!["oem42.inf".into()],
         };
         assert!(restore.validate().is_ok());
 
-        let recover = BrokerRequest::RecoverDirtyJournal { journal_path: None, dry_run: true };
+        let recover = BrokerRequest::RecoverDirtyJournal { dry_run: true };
         assert!(recover.validate().is_ok());
-
-        let export = BrokerRequest::ExportKeysToCallerPipe {
-            radio_address: "AA:BB:CC:DD:EE:FF".into(),
-            out_pipe: r"\\.\pipe\BluetoothHiFi-Out-1234-abcdef0123456789".into(),
-        };
-        assert!(export.validate().is_ok());
 
         let guard_bt = BrokerRequest::GuardBtAudioProfiles { mac: "AA:BB:CC:DD:EE:FF".into(), disable: true };
         assert!(guard_bt.validate().is_ok());
@@ -752,14 +1019,14 @@ mod tests {
         let va_deact =
             BrokerRequest::ManageVirtualAudioEndpoint { action: VirtualAudioAction::DeactivateCable16chForIdle {} };
         assert!(va_deact.validate().is_ok());
-        // Control chars, path separators, or oversized names in ActivateCable16ch must be rejected
+        // Control chars, path separators, or oversized names in ActivateCable16ch must be rejected.
         for bad_name in [r"..\evil", "bad\nname", "", &"A".repeat(81)] {
             let req = BrokerRequest::ManageVirtualAudioEndpoint {
                 action: VirtualAudioAction::ActivateCable16ch { headphone_name: Some(bad_name.into()) },
             };
             assert!(req.validate().is_err(), "expected rejection for headphone_name={bad_name:?}");
         }
-        // Arbitrary client-supplied endpoint IDs must be rejected by serde deny_unknown_fields
+        // Arbitrary client-supplied endpoint IDs must be rejected by serde deny_unknown_fields.
         let smuggled_ep = br#"{"verb":"manage_virtual_audio_endpoint","action":{"action":"deactivate_cable16ch_for_idle","endpoint_id":"{speakers}"}}"#;
         assert!(serde_json::from_slice::<BrokerRequest>(smuggled_ep).is_err());
 
@@ -769,8 +1036,6 @@ mod tests {
         {
             let req = BrokerRequest::AssignWinUsb {
                 instance_id: bad_id.into(),
-                journal_path: None,
-                pin_path: None,
                 allow_untested: false,
                 allow_experimental: false,
                 force_unsupported: false,
@@ -779,20 +1044,10 @@ mod tests {
             assert!(req.validate().is_err(), "expected rejection for {bad_id:?}");
         }
 
-        // Arbitrary file path or non-BluetoothHiFi pipe in ExportKeysToCallerPipe is rejected.
-        let bad_export = BrokerRequest::ExportKeysToCallerPipe {
-            radio_address: "AA:BB:CC:DD:EE:FF".into(),
-            out_pipe: r"C:\Users\Public\stolen_keys.json".into(),
-        };
-        assert!(bad_export.validate().is_err());
-
         // Non-OEM package names are rejected.
         let bad_pkg = BrokerRequest::RestoreNative {
             instance_id: r"USB\VID_8087&PID_0029\TEST_INSTANCE_01".into(),
-            previous: None,
             keys_pipe: None,
-            journal_path: None,
-            pin_path: None,
             remove_packages: vec![r"..\winusb.inf".into()],
         };
         assert!(bad_pkg.validate().is_err());
@@ -806,7 +1061,31 @@ mod tests {
     }
 
     #[test]
-    fn broker_caller_authorization_rejects_low_integrity_and_unprivileged_session0() {
+    fn rejects_removed_export_keys_verb_json() {
+        let legacy_export = br#"{"verb":"export_keys_to_caller_pipe","radio_address":"AA:BB:CC:DD:EE:FF","out_pipe":"\\\\.\\pipe\\BluetoothHiFi-Out-1-1"}"#;
+        assert!(serde_json::from_slice::<BrokerRequest>(legacy_export).is_err());
+    }
+
+    #[test]
+    fn rejects_client_supplied_paths_and_previous_fields() {
+        for payload in [
+            br#"{"verb":"assign_win_usb","instance_id":"USB\\VID_8087&PID_0029\\TEST01","journal_path":"C:\\evil\\j.json"}"#.as_slice(),
+            br#"{"verb":"assign_win_usb","instance_id":"USB\\VID_8087&PID_0029\\TEST01","pin_path":"C:\\evil\\pin.json"}"#.as_slice(),
+            br#"{"verb":"restore_native","instance_id":"USB\\VID_8087&PID_0029\\TEST01","previous":"@C:\\evil\\prev.json"}"#.as_slice(),
+            br#"{"verb":"restore_native","instance_id":"USB\\VID_8087&PID_0029\\TEST01","journal_path":"C:\\evil\\j.json"}"#.as_slice(),
+            br#"{"verb":"restore_native","instance_id":"USB\\VID_8087&PID_0029\\TEST01","pin_path":"C:\\evil\\pin.json"}"#.as_slice(),
+            br#"{"verb":"recover_dirty_journal","journal_path":"C:\\evil\\j.json","dry_run":true}"#.as_slice(),
+        ] {
+            assert!(
+                serde_json::from_slice::<BrokerRequest>(payload).is_err(),
+                "expected serde deny_unknown_fields rejection for {}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+    }
+
+    #[test]
+    fn per_command_authorization_enforces_integrity_session_and_sid_across_all_verbs() {
         let mk = |integrity: u32, session_id: u32, elevated: bool, sid: &str| ClientIdentity {
             pid: 4242,
             session_id,
@@ -815,31 +1094,102 @@ mod tests {
             integrity,
             image: None,
         };
+        let pinned = AllowedSidPolicy::PinnedSid("S-1-5-21-1-2-3-1001");
+        let assign_clean = BrokerRequest::AssignWinUsb {
+            instance_id: r"USB\VID_8087&PID_0029\TEST_INSTANCE_01".into(),
+            allow_untested: false,
+            allow_experimental: false,
+            force_unsupported: false,
+            skip_recovery_check: false,
+        };
 
         // Low integrity (0x1000) is always rejected.
-        assert!(authorize_caller(&mk(0x1000, 1, false, "S-1-5-21-1-2-3-1001"), true, Some(1)).is_err());
+        assert_eq!(
+            authorize_command_with_policy(
+                &mk(0x1000, 1, false, "S-1-5-21-1-2-3-1001"),
+                &assign_clean,
+                true,
+                Some(1),
+                pinned
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
         // Unprivileged Session 0 is rejected in console-required mode.
-        assert!(authorize_caller(&mk(INTEGRITY_MEDIUM, 0, false, "S-1-5-21-1-2-3-1001"), true, Some(1)).is_err());
+        assert_eq!(
+            authorize_command_with_policy(
+                &mk(INTEGRITY_MEDIUM, 0, false, "S-1-5-21-1-2-3-1001"),
+                &assign_clean,
+                true,
+                Some(1),
+                pinned
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
         // Unprivileged non-console session (e.g. session 2 while console is 1) is rejected.
-        assert!(authorize_caller(&mk(INTEGRITY_MEDIUM, 2, false, "S-1-5-21-1-2-3-1001"), true, Some(1)).is_err());
-        // Medium-Integrity interactive console user is allowed!
-        assert!(authorize_caller(&mk(INTEGRITY_MEDIUM, 1, false, "S-1-5-21-1-2-3-1001"), true, Some(1)).is_ok());
-        // High-Integrity Admin or SYSTEM is allowed regardless of session.
-        assert!(authorize_caller(&mk(INTEGRITY_HIGH, 2, true, "S-1-5-21-1-2-3-500"), true, Some(1)).is_ok());
-        assert!(authorize_caller(&mk(0x4000, 0, true, SYSTEM_SID), true, Some(1)).is_ok());
+        assert_eq!(
+            authorize_command_with_policy(
+                &mk(INTEGRITY_MEDIUM, 2, false, "S-1-5-21-1-2-3-1001"),
+                &assign_clean,
+                true,
+                Some(1),
+                pinned
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        // Missing SID file in production fails closed.
+        assert_eq!(
+            authorize_command_with_policy(
+                &mk(INTEGRITY_MEDIUM, 1, false, "S-1-5-21-1-2-3-1001"),
+                &assign_clean,
+                true,
+                Some(1),
+                AllowedSidPolicy::MissingRequiredSid("missing"),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        // Matching Medium-Integrity interactive console user is authorized for all 5 verbs without bypass flags.
+        let matching_medium = mk(INTEGRITY_MEDIUM, 1, false, "S-1-5-21-1-2-3-1001");
+        for req in [
+            assign_clean.clone(),
+            BrokerRequest::RestoreNative {
+                instance_id: r"USB\VID_8087&PID_0029\TEST_INSTANCE_01".into(),
+                keys_pipe: None,
+                remove_packages: Vec::new(),
+            },
+            BrokerRequest::RecoverDirtyJournal { dry_run: true },
+            BrokerRequest::GuardBtAudioProfiles { mac: "AA:BB:CC:DD:EE:FF".into(), disable: true },
+            BrokerRequest::ManageVirtualAudioEndpoint { action: VirtualAudioAction::DeactivateCable16chForIdle {} },
+        ] {
+            assert!(authorize_command_with_policy(&matching_medium, &req, true, Some(1), pinned).is_ok());
+        }
+        // SYSTEM is authorized regardless of session.
+        assert!(
+            authorize_command_with_policy(&mk(0x4000, 0, true, SYSTEM_SID), &assign_clean, true, Some(1), pinned)
+                .is_ok()
+        );
 
-        // Medium-Integrity danger flag clamp strips force/skip/experimental overrides.
-        let mut req = BrokerRequest::AssignWinUsb {
+        // Medium-Integrity caller requesting ANY bypass flag is denied AND clamped.
+        let mut req_bypass = BrokerRequest::AssignWinUsb {
             instance_id: r"USB\VID_8087&PID_0029\TEST_INSTANCE_01".into(),
-            journal_path: None,
-            pin_path: None,
             allow_untested: true,
             allow_experimental: true,
             force_unsupported: true,
             skip_recovery_check: true,
         };
-        req.clamp_for_caller(&mk(INTEGRITY_MEDIUM, 1, false, "S-1-5-21-1-2-3-1001"));
-        match req {
+        assert_eq!(
+            authorize_command_with_policy(&matching_medium, &req_bypass, true, Some(1), pinned).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        req_bypass.clamp_for_caller(&matching_medium);
+        match req_bypass {
             BrokerRequest::AssignWinUsb {
                 allow_untested,
                 allow_experimental,
@@ -847,13 +1197,213 @@ mod tests {
                 skip_recovery_check,
                 ..
             } => {
-                assert!(allow_untested);
+                assert!(!allow_untested);
                 assert!(!allow_experimental);
                 assert!(!force_unsupported);
                 assert!(!skip_recovery_check);
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn rejects_mismatched_caller_sid_against_broker_allowed_sid_file() {
+        let dir = std::env::temp_dir().join(format!("bluecaster-sid-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sid_file = dir.join("broker_allowed_sid.txt");
+        let foreign_sid = "S-1-5-21-999-888-777-1001";
+        crate::fs::write_atomic_str(&sid_file, &format!("{foreign_sid}\n")).expect("write SID file");
+        assert_eq!(load_allowed_user_sid(&sid_file).unwrap().as_deref(), Some(foreign_sid));
+
+        let caller_sid = crate::pipe::current_user_sid().unwrap();
+        assert_ne!(caller_sid, foreign_sid);
+        let caller = ClientIdentity {
+            pid: std::process::id(),
+            session_id: 1,
+            user_sid: caller_sid,
+            elevated: false,
+            integrity: INTEGRITY_MEDIUM,
+            image: None,
+        };
+        let pinned_from_disk = load_allowed_user_sid(&sid_file).unwrap().unwrap();
+        for req in [
+            BrokerRequest::AssignWinUsb {
+                instance_id: r"USB\VID_8087&PID_0029\TEST01".into(),
+                allow_untested: false,
+                allow_experimental: false,
+                force_unsupported: false,
+                skip_recovery_check: false,
+            },
+            BrokerRequest::RestoreNative {
+                instance_id: r"USB\VID_8087&PID_0029\TEST01".into(),
+                keys_pipe: None,
+                remove_packages: Vec::new(),
+            },
+            BrokerRequest::RecoverDirtyJournal { dry_run: true },
+            BrokerRequest::GuardBtAudioProfiles { mac: "AA:BB:CC:DD:EE:FF".into(), disable: true },
+            BrokerRequest::ManageVirtualAudioEndpoint { action: VirtualAudioAction::HideInferiorCableInput {} },
+        ] {
+            let err = authorize_command_with_policy(
+                &caller,
+                &req,
+                true,
+                Some(1),
+                AllowedSidPolicy::PinnedSid(&pinned_from_disk),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // Live named-pipe BrokerServer bound to mismatched SID file must reject with PermissionDenied (exit 3).
+        let pipe_name = format!(r"\\.\pipe\BlueCaster-TestBrokerSidMismatch-{}", std::process::id());
+        let server = BrokerServer::bind_with_allowed_sid_path(&pipe_name, false, Some(sid_file.clone()))
+            .expect("bind SID-pinned test broker");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let _ = server.serve_loop(&stop_srv, |_c, _r| BrokerResponse {
+                exit_code: 0,
+                result: serde_json::json!({ "ok": true }),
+            });
+        });
+
+        let resp = BrokerClient::call_pipe(&pipe_name, &BrokerRequest::RecoverDirtyJournal { dry_run: true }, false)
+            .expect("call SID-pinned pipe");
+        assert_eq!(resp.exit_code, 3);
+        assert_eq!(resp.result["error"]["kind"], "permission_denied");
+
+        BrokerServer::signal_stop(&pipe_name, &stop);
+        handle.join().expect("broker thread join");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mk_usb_device(
+        instance_id: &str,
+        (vid, pid): (u16, u16),
+        usb_class: Option<UsbClass>,
+        class_guid: &str,
+        service: &str,
+        driver_kind: DriverKind,
+        compat: &[&str],
+    ) -> UsbDevice {
+        UsbDevice {
+            instance_id: instance_id.into(),
+            device_path: format!(r"\\?\usb#test#{pid:04x}"),
+            vid,
+            pid,
+            name: "Test USB Device".into(),
+            bus_reported_name: None,
+            manufacturer: "Test".into(),
+            hardware_ids: Vec::new(),
+            compatible_ids: compat.iter().map(|s| (*s).into()).collect(),
+            usb_class,
+            function_classes: Vec::new(),
+            driver: DriverInfo { service: service.into(), class_guid: class_guid.into(), ..DriverInfo::default() },
+            driver_kind,
+            problem_code: None,
+            probe: None,
+            status: DevNodeStatus { present: true, started: true, ..DevNodeStatus::default() },
+            functions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn medium_integrity_pnp_and_policy_rejects_non_bt_and_unverified_controllers() {
+        let medium_caller = ClientIdentity {
+            pid: 1001,
+            session_id: 1,
+            user_sid: "S-1-5-21-1-2-3-1001".into(),
+            elevated: false,
+            integrity: INTEGRITY_MEDIUM,
+            image: None,
+        };
+        let requested_bypass =
+            TakeoverPolicy { allow_untested: true, allow_experimental: true, force_unsupported: true };
+
+        let non_bt_hid = mk_usb_device(
+            r"USB\VID_046D&PID_C52B\HIDTEST01",
+            (0x046D, 0xC52B),
+            Some(UsbClass { class: 0x03, subclass: 0x01, protocol: 0x02 }),
+            "{745A17A0-74D3-11D0-B6FE-00A0C90F57DA}",
+            "HidUsb",
+            DriverKind::Other,
+            &[r"USB\Class_03&SubClass_01&Prot_02"],
+        );
+        let unknown_winusb = mk_usb_device(
+            r"USB\VID_1234&PID_5678\UNKNOWNWINUSB",
+            (0x1234, 0x5678),
+            Some(UsbClass { class: 0xFF, subclass: 0x00, protocol: 0x00 }),
+            USB_DEVICE_CLASS_GUID,
+            "WINUSB",
+            DriverKind::WinUsb,
+            &[r"USB\Class_FF&SubClass_00&Prot_00"],
+        );
+        let untested_realtek = mk_usb_device(
+            r"USB\VID_0BDA&PID_8771\UNTESTED01",
+            (0x0BDA, 0x8771),
+            Some(UsbClass::BLUETOOTH),
+            BLUETOOTH_CLASS_GUID,
+            "BTHUSB",
+            DriverKind::Bluetooth,
+            &[r"USB\Class_E0&SubClass_01&Prot_01"],
+        );
+        let tested_ax200 = mk_usb_device(
+            r"USB\VID_8087&PID_0029\AX200TEST01",
+            (0x8087, 0x0029),
+            Some(UsbClass::BLUETOOTH),
+            BLUETOOTH_CLASS_GUID,
+            "BTHUSB",
+            DriverKind::Bluetooth,
+            &[r"USB\Class_E0&SubClass_01&Prot_01"],
+        );
+        let devices = vec![non_bt_hid.clone(), unknown_winusb.clone(), untested_realtek.clone(), tested_ax200.clone()];
+
+        // 1. Non-Bluetooth USB HID device must be rejected even if requested_policy has all bypasses on.
+        assert!(
+            verify_broker_pnp_target(&non_bt_hid.instance_id, &devices, &medium_caller, requested_bypass, true, None)
+                .is_err()
+        );
+        // 2. Unknown vendor WinUSB device must be rejected.
+        assert!(
+            verify_broker_pnp_target(
+                &unknown_winusb.instance_id,
+                &devices,
+                &medium_caller,
+                requested_bypass,
+                true,
+                None
+            )
+            .is_err()
+        );
+        // 3. Hardware-untested UpstreamDriverPath controller must be rejected for Medium-Integrity even with bypass flags.
+        assert!(
+            verify_broker_pnp_target(
+                &untested_realtek.instance_id,
+                &devices,
+                &medium_caller,
+                requested_bypass,
+                true,
+                None
+            )
+            .is_err()
+        );
+        // 4. Absent instance_id must be rejected on assign.
+        assert!(
+            verify_broker_pnp_target(
+                r"USB\VID_8087&PID_0029\MISSING01",
+                &devices,
+                &medium_caller,
+                requested_bypass,
+                true,
+                None
+            )
+            .is_err()
+        );
+        // 5. Maintainer hardware-tested Intel AX200 passes cleanly.
+        assert!(
+            verify_broker_pnp_target(&tested_ax200.instance_id, &devices, &medium_caller, requested_bypass, true, None)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -869,7 +1419,7 @@ mod tests {
                     assert_eq!(caller.pid, std::process::id());
                     assert!(caller.integrity >= INTEGRITY_MEDIUM);
                     match req {
-                        BrokerRequest::RecoverDirtyJournal { dry_run, .. } => BrokerResponse {
+                        BrokerRequest::RecoverDirtyJournal { dry_run } => BrokerResponse {
                             exit_code: 0,
                             result: serde_json::json!({
                                 "ok": true,
@@ -886,12 +1436,8 @@ mod tests {
         });
 
         // 1. Valid typed RPC round-trip.
-        let resp = BrokerClient::call_pipe(
-            &pipe_name,
-            &BrokerRequest::RecoverDirtyJournal { journal_path: None, dry_run: true },
-            false,
-        )
-        .expect("valid RPC round-trip");
+        let resp = BrokerClient::call_pipe(&pipe_name, &BrokerRequest::RecoverDirtyJournal { dry_run: true }, false)
+            .expect("valid RPC round-trip");
         assert_eq!(resp.exit_code, 0);
         assert_eq!(resp.result["ok"], true);
         assert_eq!(resp.result["caller_pid"], std::process::id());

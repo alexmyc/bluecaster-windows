@@ -343,7 +343,7 @@ pub fn import_windows(state: &Arc<CoreState>, adapter: &str, only: Option<&[Stri
     let radio = bt_host::addr_str(&radio_addr);
     // The devices ticked in the setup's list (issue #86)
     let only: Option<Vec<[u8; 6]>> = only.map(|list| list.iter().map(|a| address(a)).collect()).transpose()?;
-    let (code, result) = crate::driver::run(&state.config_dir(), &["windows-keys", &radio])?;
+    let (code, result) = crate::driver::read_windows_keys(&state.config_dir(), &radio)?;
     if code != 0 || result.get("ok").and_then(Value::as_bool) != Some(true) {
         tracing::warn!("Windows' keys of {radio}: helper exit {code}");
         return Err(err("adapter.import_failed", "ipc.error.import_failed"));

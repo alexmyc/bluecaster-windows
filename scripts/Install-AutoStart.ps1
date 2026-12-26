@@ -5,7 +5,7 @@
     Medium-Integrity privilege separation:
       - ACL-hardened %ProgramFiles%\BlueCaster\ binaries
       - AtStartup SYSTEM Boot Recovery task
-      - Minimal LocalSystem BlueCasterDriverBroker SCM service (6-verb IPC)
+      - Minimal LocalSystem BlueCasterDriverBroker SCM service (5-verb IPC)
       - Unprivileged Medium-Integrity (RunLevel Limited) logon tray task
 .DESCRIPTION
     Enforces a strict atomic installation order so logon auto-start is NEVER
@@ -16,18 +16,20 @@
          %ProgramFiles%\BlueCaster\ with icacls inheritance stripped (write:
          SYSTEM + Administrators; Users: RX) and prints their SHA-256 hashes.
       2. Creates %ProgramData%\BlueCaster\ for the WAL recovery journal,
-         boot-recovery.log, and driver-broker.log with icacls inheritance
-         stripped (write: SYSTEM + Administrators; Users: R).
+         adapter_pin.json (copied if present), broker_allowed_sid.txt
+         (installing user's SID), boot-recovery.log, and driver-broker.log with
+         icacls inheritance stripped (write: SYSTEM + Administrators; Users: R).
       3. Registers and verifies "Bluetooth Hi-Fi Boot Recovery" (AtStartup,
          NT AUTHORITY\SYSTEM, RunLevel Highest) before user logon so any crash,
          force-kill, or power loss restores native BTHUSB automatically.
       4. Registers and starts the minimal "BlueCasterDriverBroker" SCM service
          (NT AUTHORITY\LocalSystem, Auto-Start) executing
          %ProgramFiles%\BlueCaster\bluecaster-driver.exe broker-service.
-         Exposes a strict 6-verb allowlist over an SDDL-protected local named
-         pipe (driver switch/restore/journal recovery/key export + MAC-scoped
-         BTHENUM audio guard + hardware-verified VB-CABLE endpoint lifecycle)
-         with zero audio codecs, zero BTstack code, and zero network stack.
+         Exposes a strict 5-verb allowlist with server-derived %ProgramData%
+         paths and installer SID binding over an SDDL-protected local named
+         pipe (driver switch/restore/journal recovery + MAC-scoped BTHENUM
+         audio guard + hardware-verified VB-CABLE endpoint lifecycle) with
+         zero audio codecs, zero BTstack code, and zero network stack.
       5. Only after Boot Recovery and Driver Broker verification succeed,
          removes legacy HKCU Run startup entries (logging each removed entry)
          and registers interactive "Bluetooth Hi-Fi Auto-Start" (AtLogOn,
@@ -62,7 +64,7 @@ $TaskName           = "Bluetooth Hi-Fi Auto-Start"
 $BootRecoveryTask   = "Bluetooth Hi-Fi Boot Recovery"
 $BrokerServiceName  = "BlueCasterDriverBroker"
 $BrokerDisplayName  = "BlueCaster Privileged Driver Broker"
-$BrokerDescription  = "Minimal LocalSystem PnP & virtual-audio broker allowing Medium-Integrity BlueCaster to switch/restore USB Bluetooth drivers, guard BTHENUM audio profiles, and manage the VB-CABLE virtual endpoint via a strict 6-verb allowlist."
+$BrokerDescription  = "Minimal LocalSystem PnP & virtual-audio broker allowing Medium-Integrity BlueCaster to switch/restore verified USB Bluetooth drivers, guard BTHENUM audio profiles, and manage the VB-CABLE virtual endpoint via a strict 5-verb allowlist."
 $Workspace          = Split-Path -Parent $PSScriptRoot
 $CoreExe            = Join-Path $Workspace "target\release\bluecaster-core.exe"
 $DriverExe          = Join-Path $Workspace "target\release\bluecaster-driver.exe"
@@ -73,6 +75,9 @@ $RecoveryDataDir    = Join-Path $env:ProgramData "BlueCaster"
 $JournalPath        = Join-Path $RecoveryDataDir "driver_takeover_journal.json"
 $BootLogPath        = Join-Path $RecoveryDataDir "boot-recovery.log"
 $BrokerLogPath      = Join-Path $RecoveryDataDir "driver-broker.log"
+$AllowedSidPath     = Join-Path $RecoveryDataDir "broker_allowed_sid.txt"
+$ProtectedPinPath   = Join-Path $RecoveryDataDir "adapter_pin.json"
+$WorkspacePinPath   = Join-Path $Workspace "config\adapter_pin.json"
 $CoreArgs           = "--background --ldac-auto --workspace `"$Workspace`""
 $BootArgs           = "restore-dirty --journal `"$JournalPath`" --log `"$BootLogPath`""
 $BrokerBinPath      = "`"$ProtectedDriverExe`" broker-service --log `"$BrokerLogPath`""
@@ -359,10 +364,10 @@ if ($Uninstall) {
             Write-Host "[INFO] Scheduled Task '$name' is not installed." -ForegroundColor DarkGray
         }
     }
-    foreach ($bin in @($ProtectedCoreExe, $ProtectedDriverExe)) {
+    foreach ($bin in @($ProtectedCoreExe, $ProtectedDriverExe, $AllowedSidPath, $ProtectedPinPath)) {
         if (Test-Path -LiteralPath $bin) {
             Remove-Item -LiteralPath $bin -Force
-            Write-Host "[OK] Removed protected binary '$bin'." -ForegroundColor Green
+            Write-Host "[OK] Removed protected file '$bin'." -ForegroundColor Green
         }
     }
     if ((Test-Path -LiteralPath $ProtectedDir) -and (@(Get-ChildItem -LiteralPath $ProtectedDir -Force).Count -eq 0)) {
@@ -387,6 +392,8 @@ Assert-NotReparsePoint -TargetPath $RecoveryDataDir
 Assert-NotReparsePoint -TargetPath $JournalPath
 Assert-NotReparsePoint -TargetPath $BootLogPath
 Assert-NotReparsePoint -TargetPath $BrokerLogPath
+Assert-NotReparsePoint -TargetPath $AllowedSidPath
+Assert-NotReparsePoint -TargetPath $ProtectedPinPath
 
 # Stop running tray process and broker service gracefully so protected binaries can be updated cleanly
 if (Get-Process -Name "bluecaster-core" -ErrorAction SilentlyContinue) {
@@ -429,6 +436,32 @@ New-Item -ItemType Directory -Force -Path $RecoveryDataDir | Out-Null
 & icacls $RecoveryDataDir /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "BUILTIN\Users:(OI)(CI)R" | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to lock down ACLs on '$RecoveryDataDir' (icacls exit code $LASTEXITCODE)."
+}
+
+# Persist the installing user's Windows SID into ACL-locked %ProgramData%\BlueCaster\broker_allowed_sid.txt
+# so BlueCasterDriverBroker strictly binds pipe DACL & per-command authorization to this user SID.
+$InstallingUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if ($InstallingUserSid -notmatch '^S-1-[0-9-]+$') {
+    throw "Resolved installing user SID '$InstallingUserSid' is invalid."
+}
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($AllowedSidPath, ($InstallingUserSid + "`n"), $utf8NoBom)
+& icacls $AllowedSidPath /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:F" "BUILTIN\Administrators:F" "BUILTIN\Users:R" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to lock down ACLs on '$AllowedSidPath' (icacls exit code $LASTEXITCODE)."
+}
+Write-Host "[OK] Persisted ACL-locked broker caller SID ($InstallingUserSid) to '$AllowedSidPath'." -ForegroundColor Green
+
+# Copy optional machine adapter_pin.json read-only into %ProgramData%\BlueCaster\adapter_pin.json
+# (leaving workspace config\adapter_pin.json completely untouched).
+if (Test-Path -LiteralPath $WorkspacePinPath) {
+    Assert-NotReparsePoint -TargetPath $WorkspacePinPath
+    Copy-Item -LiteralPath $WorkspacePinPath -Destination $ProtectedPinPath -Force
+    & icacls $ProtectedPinPath /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:F" "BUILTIN\Administrators:F" "BUILTIN\Users:R" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to lock down ACLs on '$ProtectedPinPath' (icacls exit code $LASTEXITCODE)."
+    }
+    Write-Host "[OK] Synced ACL-locked adapter pin to '$ProtectedPinPath'." -ForegroundColor Green
 }
 
 # === PHASE 3 (ATOMIC ORDER): Register & Verify SYSTEM AtStartup Boot Recovery ===
@@ -501,7 +534,7 @@ if ($LASTEXITCODE -ne 0) {
 Start-Service -Name $BrokerServiceName -ErrorAction Stop
 $brokerRef = Get-Service -Name $BrokerServiceName -ErrorAction Stop
 $brokerRef.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, (New-TimeSpan -Seconds 15))
-Write-Host "[OK] Started minimal LocalSystem SCM service '$BrokerServiceName' (strict 6-verb IPC allowlist)." -ForegroundColor Green
+Write-Host "[OK] Started minimal LocalSystem SCM service '$BrokerServiceName' (strict 5-verb IPC allowlist)." -ForegroundColor Green
 
 # === PHASE 5 (ONLY AFTER RECOVERY + BROKER VERIFIED): Register Medium-Integrity Auto-Start ===
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
