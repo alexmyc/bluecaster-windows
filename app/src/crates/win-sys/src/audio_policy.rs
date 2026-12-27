@@ -334,9 +334,9 @@ pub fn all_render_endpoints() -> windows::core::Result<Vec<RenderEndpointSummary
 }
 
 /// Clean standby display label for our hidden virtual playback endpoint.
-pub const STANDBY_VIRTUAL_ENDPOINT_NAME: &str = "Bluetooth Hi-Fi Headphones";
+pub const STANDBY_VIRTUAL_ENDPOINT_NAME: &str = "BlueCaster Hi-Fi Headphones";
 /// Parenthesized adapter label shown in Windows Sound / Taskbar flyout.
-pub const VIRTUAL_ADAPTER_BRAND: &str = "Bluetooth Hi-Fi";
+pub const VIRTUAL_ADAPTER_BRAND: &str = "BlueCaster Hi-Fi";
 
 /// `{b3f8fa53-0004-438e-9003-51a46e139bfc}, 2` — underlying PnP device instance
 /// path (`{1}.BTHENUM\{0000110B-...}_...\...&<MAC12>_C00000000` for Classic A2DP).
@@ -543,7 +543,7 @@ pub fn active_bt_a2dp_playback_endpoints(target_macs: &[String]) -> Vec<ActiveBt
 
 /// Returns `Some(peak)` if Windows' current default multimedia render endpoint
 /// (e.g. `Speakers`, wired USB-C earphones, a native BT Stereo endpoint, or
-/// `<Device> (Bluetooth Hi-Fi)`) currently has at least one active non-system
+/// `<Device> (BlueCaster Hi-Fi)`) currently has at least one active non-system
 /// audio session whose OWN per-session `IAudioMeterInformation` peak exceeds
 /// `-66 dBFS` (`0.0005`).
 ///
@@ -579,7 +579,11 @@ pub fn current_non_bt_default_render_endpoint_id() -> Option<String> {
     }
     if let Some(name) = string_property(&store, &PKEY_Device_FriendlyName) {
         let lower = name.to_ascii_lowercase();
-        if lower.contains("vb-audio") || lower.contains("bluetooth hi-fi") || lower.contains("hands-free") {
+        if lower.contains("vb-audio")
+            || lower.contains("bluecaster hi-fi")
+            || lower.contains("bluetooth hi-fi")
+            || lower.contains("hands-free")
+        {
             return None;
         }
     }
@@ -637,7 +641,7 @@ fn mute_non_system_sessions_on_device(device: &IMMDevice) -> Vec<ISimpleAudioVol
 /// `IAudioEndpointVolume::SetMute`, which would send `AVRCP SetAbsoluteVolume(0)`
 /// and wipe the speaker's volume down to `0%`). On `Drop` (after `driver::assign`),
 /// restores every muted app session cleanly. Never touches `Speakers`, wired
-/// earphones, or `<Device> (Bluetooth Hi-Fi)`.
+/// earphones, or `<Device> (BlueCaster Hi-Fi)`.
 pub struct BtEndpointMuteGuard {
     _com: Option<ComApartment>,
     muted_sessions: Vec<ISimpleAudioVolume>,
@@ -711,7 +715,7 @@ struct ShieldConfig {
 ///    so Windows `BthA2dp.sys` never sends `AVRCP SetAbsoluteVolume(0)` to wipe
 ///    the speaker/headphones' hardware volume to `0%`.
 /// 3. Invokes `on_shielded(mac, bounced_default)` so the auto-switch state
-///    machine immediately pauses media and hands off to `Bluetooth Hi-Fi`
+///    machine immediately pauses media and hands off to `BlueCaster Hi-Fi`
 ///    (including when the user manually selects `<Device> Stereo` or `<Device>
 ///    Hands-Free` in Windows' "Select playback device" menu!).
 pub struct StandbyBurstShield {
@@ -1350,13 +1354,14 @@ pub fn extract_endpoint_guid(device_id: &str) -> Option<&str> {
 }
 
 /// Formats the user-visible Windows playback endpoint name for a connected
-/// headphone (e.g. `"Technics EAH-AZ80 (Bluetooth Hi-Fi)"`).
+/// headphone (e.g. `"Technics EAH-AZ80 (BlueCaster Hi-Fi)"`).
 pub fn format_dynamic_endpoint_name(headphone_name: &str) -> String {
     let clean = headphone_name.trim();
     if clean.is_empty() {
         return STANDBY_VIRTUAL_ENDPOINT_NAME.to_string();
     }
-    if clean.to_ascii_lowercase().contains("(bluetooth hi-fi)") {
+    let clean_lower = clean.to_ascii_lowercase();
+    if clean_lower.contains("(bluecaster hi-fi)") || clean_lower.contains("(bluetooth hi-fi)") {
         clean.to_string()
     } else {
         format!("{clean} ({VIRTUAL_ADAPTER_BRAND})")
@@ -1366,7 +1371,7 @@ pub fn format_dynamic_endpoint_name(headphone_name: &str) -> String {
 /// Checks via immutable MMDevice hardware properties (`VBAudioVACWDM` driver
 /// service + `EndpointFormFactor::LineLevel (2)`) whether `device_id` is VB-CABLE's
 /// clean 16ch render endpoint (remains true even after dynamically renaming the
-/// endpoint to `"Technics EAH-AZ80 (Bluetooth Hi-Fi)"` or `"Bluetooth Hi-Fi Headphones"`).
+/// endpoint to `"Technics EAH-AZ80 (BlueCaster Hi-Fi)"` or `"BlueCaster Hi-Fi Headphones"`).
 /// COM must be initialised on the calling thread.
 pub fn is_vbaudio_16ch_hardware(device_id: &str) -> bool {
     if device_id.is_empty() {
@@ -1445,8 +1450,8 @@ fn set_store_string(store: &IPropertyStore, key: &PROPERTYKEY, text: &str) -> wi
 
 /// Dynamically updates a Windows MMDevice render endpoint's friendly name so
 /// Windows' Taskbar Volume Flyout and Sound settings display e.g.
-/// **`Technics EAH-AZ80 (Bluetooth Hi-Fi)`** or **`Sony WH-1000XM4 (Bluetooth Hi-Fi)`**
-/// (or **`Bluetooth Hi-Fi Headphones`** when standby/hidden).
+/// **`Technics EAH-AZ80 (BlueCaster Hi-Fi)`** or **`Sony WH-1000XM4 (BlueCaster Hi-Fi)`**
+/// (or **`BlueCaster Hi-Fi Headphones`** when standby/hidden).
 ///
 /// Strategy:
 /// 1. Writes `PKEY_AUDIO_ADAPTER_NAME` (`{b3f8fa53-...},6`) and `PKEY_Device_FriendlyName`
@@ -2119,7 +2124,7 @@ struct Pairing {
     /// Immutable driver service (`{a8b865dd-...},8`, e.g. `"VBAudioVACWDM"`):
     /// keeps `CABLE In 16ch` paired with `CABLE Output` for WASAPI Exclusive
     /// Mode passthrough even after dynamically renaming the playback endpoint
-    /// to `<Headphone> (Bluetooth Hi-Fi)`.
+    /// to `<Headphone> (BlueCaster Hi-Fi)`.
     driver_service: Option<String>,
 }
 
@@ -2462,8 +2467,8 @@ mod tests {
         assert_eq!(paired(&headset, &caps), vec![1]);
         // No container of its own: the cable's capture side by its adapter
         assert_eq!(paired(&ep(None, Some("VB-Audio Virtual Cable"), Some("VBAudioVACWDM")), &caps), vec![2]);
-        // Dynamically renamed virtual cable ("Bluetooth Hi-Fi"): still pairs via immutable VBAudioVACWDM service!
-        assert_eq!(paired(&ep(None, Some("Bluetooth Hi-Fi"), Some("VBAudioVACWDM")), &caps), vec![2]);
+        // Dynamically renamed virtual cable ("BlueCaster Hi-Fi"): still pairs via immutable VBAudioVACWDM service!
+        assert_eq!(paired(&ep(None, Some("BlueCaster Hi-Fi"), Some("VBAudioVACWDM")), &caps), vec![2]);
         // A container no capture endpoint has: the adapter decides
         assert_eq!(paired(&ep(Some(9), Some("Realtek(R) Audio"), None), &caps), vec![0]);
         // Nothing in common
@@ -2557,8 +2562,13 @@ mod tests {
             Some("{cd68d19b-cc9d-4ada-ab71-8812c3fc0da2}")
         );
         assert_eq!(extract_endpoint_guid("invalid"), None);
-        assert_eq!(format_dynamic_endpoint_name("Technics EAH-AZ80"), "Technics EAH-AZ80 (Bluetooth Hi-Fi)");
-        assert_eq!(format_dynamic_endpoint_name("Sony WH-1000XM4"), "Sony WH-1000XM4 (Bluetooth Hi-Fi)");
+        assert_eq!(format_dynamic_endpoint_name("Technics EAH-AZ80"), "Technics EAH-AZ80 (BlueCaster Hi-Fi)");
+        assert_eq!(format_dynamic_endpoint_name("Sony WH-1000XM4"), "Sony WH-1000XM4 (BlueCaster Hi-Fi)");
+        assert_eq!(
+            format_dynamic_endpoint_name("Technics EAH-AZ80 (BlueCaster Hi-Fi)"),
+            "Technics EAH-AZ80 (BlueCaster Hi-Fi)"
+        );
+        // Legacy branded strings still avoid double-suffixing
         assert_eq!(
             format_dynamic_endpoint_name("Technics EAH-AZ80 (Bluetooth Hi-Fi)"),
             "Technics EAH-AZ80 (Bluetooth Hi-Fi)"
@@ -2638,7 +2648,7 @@ mod tests {
         );
         // Non-BT devices must NEVER match even if name shares a substring
         assert_eq!(
-            match_bt_target_endpoint(r"{1}.ROOT\MEDIA\0001", "Test Earbuds B (Bluetooth Hi-Fi)", &targets),
+            match_bt_target_endpoint(r"{1}.ROOT\MEDIA\0001", "Test Earbuds B (BlueCaster Hi-Fi)", &targets),
             None
         );
 

@@ -1573,7 +1573,7 @@
   "error.driver_rollback_failed": "드라이버를 변경하지 못했고 어댑터의 원래 드라이버도 복원하지 못했습니다. 어댑터를 뽑았다가 다시 꽂으세요. 그래도 작동하지 않으면 Windows를 다시 시작하세요.",
   "ui.v1_running.title": "다른 BlueCaster가 실행 중입니다",
   "ui.v1_running.text": "BlueCaster 두 개가 Bluetooth 어댑터를 함께 사용할 수는 없습니다. 다른 BlueCaster의 트레이 아이콘에서 [종료]를 선택하세요.",
-  "help.third_party": "또한 libldac(Apache-2.0), libopenaptx(LGPL-2.1+, © 2017 Aurelien Jacobs, © 2018-2020 Pali Rohár), Fraunhofer FDK AAC, Bluedroid SBC(Apache-2.0), LHDC V5 인코더(Apache-2.0, AOSP 기반, FFT는 KISS FFT, BSD-3-Clause), libopus(BSD-3-Clause), liblc3(Apache-2.0), GPUI 및 기타 Rust 라이브러리가 포함되어 있습니다. 라이선스 전문은 프로그램과 같은 위치의 \"licenses\" 폴더에 있습니다.",
+  "help.third_party": "Includes BTstack (non-commercial use only), libldac (Apache-2.0), Fraunhofer FDK AAC (no patent license), Bluedroid SBC (Apache-2.0), liblc3 (Apache-2.0), and open-source Rust libraries. See NOTICE and THIRD_PARTY_NOTICES.md in the repository for full license terms.",
   "ui.settings.core_version": "코어 %s",
   "dbgc.col_step": "단계",
   "dbgc.col_status": "상태",

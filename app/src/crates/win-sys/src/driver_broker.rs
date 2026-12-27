@@ -106,7 +106,7 @@ const USB_CLASS_GUID: &str = "{36FC9E60-C465-11CF-8056-444553540000}";
 pub enum VirtualAudioAction {
     /// Permanently hide VB-CABLE's inferior `CABLE Input` endpoint only.
     HideInferiorCableInput {},
-    /// Dynamically rename (`<headphone_name> (Bluetooth Hi-Fi)`), unhide,
+    /// Dynamically rename (`<headphone_name> (BlueCaster Hi-Fi)`), unhide,
     /// enforce 2-ch 24-bit 48000 Hz stereo, Exclusive Mode + Priority,
     /// `Disable_SysFx = 1`, and VB-CABLE 48000 Hz / 2048-sample latency
     /// strictly on the hardware-verified `VBAudioVACWDM` 16ch endpoint.
@@ -114,7 +114,7 @@ pub enum VirtualAudioAction {
         #[serde(default)]
         headphone_name: Option<String>,
     },
-    /// Reset friendly name back to `Bluetooth Hi-Fi Headphones`, hide
+    /// Reset friendly name back to `BlueCaster Hi-Fi Headphones`, hide
     /// `CABLE In 16ch`, and keep inferior `CABLE Input` hidden.
     DeactivateCable16chForIdle {},
 }

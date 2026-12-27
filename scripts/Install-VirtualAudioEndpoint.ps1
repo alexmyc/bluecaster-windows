@@ -2,9 +2,9 @@
 <#
 .SYNOPSIS
     Installs (or configures / uninstalls) Microsoft WHQL-signed VB-Audio Virtual
-    Cable so Bluetooth Hi-Fi uses `CABLE In 16ch (VB-Audio Virtual Cable)` exclusively
+    Cable so BlueCaster Hi-Fi uses `CABLE In 16ch (VB-Audio Virtual Cable)` exclusively
     as a clean 2-channel stereo, 24-bit, 48000 Hz independent playback endpoint
-    ("Bluetooth Hi-Fi Headphones") without touching built-in speakers, Secure Boot,
+    ("BlueCaster Hi-Fi Headphones") without touching built-in speakers, Secure Boot,
     or the Bluetooth adapter driver.
 .DESCRIPTION
     - Verifies the exact SHA-256 of VB-Audio's official signed pack
@@ -52,7 +52,7 @@ function Find-VbCable16chEndpointKey {
         $isVbCable = ($driver -like "*VBAudioVAC*") -or ($iface -like "*VB-Audio Virtual Cable*")
         if (-not $isVbCable) { continue }
         if ($desc -eq "CABLE Input") { continue }
-        if ($desc -like "*16ch*" -or $iface -eq "Bluetooth Hi-Fi") {
+        if ($desc -like "*16ch*" -or $iface -eq "BlueCaster Hi-Fi" -or $iface -eq "Bluetooth Hi-Fi") {
             return $item
         }
     }
@@ -206,8 +206,8 @@ if ($setupCode -ne 0) {
 }
 
 Write-Host ""
-Write-Host "[DONE] Bluetooth Hi-Fi Headphones independent virtual audio routing configured cleanly:" -ForegroundColor Green
+Write-Host "[DONE] BlueCaster Hi-Fi Headphones independent virtual audio routing configured cleanly:" -ForegroundColor Green
 Write-Host "  * Inferior 'CABLE Input' is permanently hidden." -ForegroundColor Green
 Write-Host "  * 'CABLE In 16ch (VB-Audio Virtual Cable)' is set to 2ch 24-bit 48000 Hz stereo and hidden while idle." -ForegroundColor Green
-Write-Host "  * When your headphones connect, Bluetooth Hi-Fi unhides 'CABLE In 16ch' and switches playback automatically," -ForegroundColor Green
+Write-Host "  * When your headphones connect, BlueCaster Hi-Fi unhides 'CABLE In 16ch' and switches playback automatically," -ForegroundColor Green
 Write-Host "    leaving built-in speakers 100% untouched and unmuted." -ForegroundColor Green

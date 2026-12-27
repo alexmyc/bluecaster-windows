@@ -1573,7 +1573,7 @@
   "error.driver_rollback_failed": "A troca de driver falhou, e não foi possível restaurar o driver original do adaptador. Desconecte o adaptador e conecte-o novamente. Se ainda assim não funcionar, reinicie o Windows.",
   "ui.v1_running.title": "Outra instância do BlueCaster está em execução",
   "ui.v1_running.text": "Duas instâncias não podem compartilhar o adaptador Bluetooth. Encerre a outra pelo ícone da área de notificação.",
-  "help.third_party": "Também inclui libldac (Apache-2.0), libopenaptx (LGPL-2.1+, © 2017 Aurelien Jacobs, © 2018-2020 Pali Rohár), Fraunhofer FDK AAC, Bluedroid SBC (Apache-2.0), o codificador LHDC V5 (Apache-2.0, derivado do AOSP; FFT do KISS FFT, BSD-3-Clause), libopus (BSD-3-Clause), liblc3 (Apache-2.0), GPUI e outras bibliotecas Rust. Os textos das licenças estão na pasta \"licenses\" ao lado do programa.",
+  "help.third_party": "Includes BTstack (non-commercial use only), libldac (Apache-2.0), Fraunhofer FDK AAC (no patent license), Bluedroid SBC (Apache-2.0), liblc3 (Apache-2.0), and open-source Rust libraries. See NOTICE and THIRD_PARTY_NOTICES.md in the repository for full license terms.",
   "ui.settings.core_version": "núcleo %s",
   "dbgc.col_step": "Etapa",
   "dbgc.col_status": "Estado",

@@ -76,7 +76,7 @@ pub struct FlyoutDevice {
     pub profile_name: String,
     pub label: String,
     /// Dynamic Windows playback endpoint name shown under the active headphone
-    /// (e.g. `"Output: Technics EAH-AZ80 (Bluetooth Hi-Fi)"`).
+    /// (e.g. `"Output: Technics EAH-AZ80 (BlueCaster Hi-Fi)"`).
     pub output_label: Option<String>,
     pub active: bool,
     pub connecting: bool,
@@ -110,7 +110,7 @@ impl Default for FlyoutModel {
         Self {
             streaming: false,
             switching: false,
-            title: "Bluetooth Hi-Fi Standby".into(),
+            title: "BlueCaster Hi-Fi Standby".into(),
             subtitle: "Native Windows BT".into(),
             hid_line: "HID: Managed by Native Windows BT".into(),
             hid_connected: false,
@@ -1317,7 +1317,7 @@ fn run_flyout_thread(
         let hwnd = match CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class_name,
-            w!("Bluetooth Hi-Fi"),
+            w!("BlueCaster Hi-Fi"),
             WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,
@@ -1375,7 +1375,7 @@ mod tests {
                 FlyoutDevice {
                     profile_name: "Technics EAH-AZ80".into(),
                     label: "Technics EAH-AZ80".into(),
-                    output_label: Some("Output: Technics EAH-AZ80 (Bluetooth Hi-Fi)".into()),
+                    output_label: Some("Output: Technics EAH-AZ80 (BlueCaster Hi-Fi)".into()),
                     active: true,
                     connecting: false,
                     disconnecting: false,

@@ -1573,7 +1573,7 @@
   "error.driver_rollback_failed": "ドライバーの変更に失敗し、アダプターを元のドライバーに戻せませんでした。アダプターを抜いて挿し直してください。それでも動かない場合は Windows を再起動してください。",
   "ui.v1_running.title": "別の BlueCaster が起動しています",
   "ui.v1_running.text": "2 つの BlueCaster で同じ Bluetooth アダプターは使えません。もう一方をトレイアイコンから終了してください。",
-  "help.third_party": "このほか libldac（Apache-2.0）、libopenaptx（LGPL-2.1+、© 2017 Aurelien Jacobs、© 2018-2020 Pali Rohár）、Fraunhofer FDK AAC、Bluedroid SBC（Apache-2.0）、LHDC V5 エンコーダー（Apache-2.0、AOSP 由来。FFT は KISS FFT、BSD-3-Clause）、libopus（BSD-3-Clause）、liblc3（Apache-2.0）、GPUI などの Rust ライブラリを含みます。ライセンス全文はプログラムと同じ場所の「licenses」フォルダーにあります。",
+  "help.third_party": "Includes BTstack (non-commercial use only), libldac (Apache-2.0), Fraunhofer FDK AAC (no patent license), Bluedroid SBC (Apache-2.0), liblc3 (Apache-2.0), and open-source Rust libraries. See NOTICE and THIRD_PARTY_NOTICES.md in the repository for full license terms.",
   "ui.settings.core_version": "コア %s",
   "dbgc.col_step": "手順",
   "dbgc.col_status": "状態",

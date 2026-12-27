@@ -1,4 +1,4 @@
-# Hardware & OS Validation Matrix — BlueCaster for Windows (Bluetooth Hi-Fi)
+# Hardware & OS Validation Matrix — BlueCaster for Windows (BlueCaster Hi-Fi)
 
 This document strictly distinguishes OS builds, controllers, and audio devices **physically tested by this fork's maintainer** from platforms and adapters that rely on **upstream BlueCaster driver/firmware loader paths (hardware-untested in this fork)**.
 

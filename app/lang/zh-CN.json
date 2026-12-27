@@ -1573,7 +1573,7 @@
   "error.driver_rollback_failed": "更改驱动程序失败，且无法将适配器恢复为原始驱动程序。请拔下适配器再重新插入。如果仍无法使用，请重启 Windows。",
   "ui.v1_running.title": "另一个 BlueCaster 正在运行",
   "ui.v1_running.text": "两个 BlueCaster 不能同时使用蓝牙适配器。请通过另一个 BlueCaster 的托盘图标将其退出。",
-  "help.third_party": "还包含 libldac (Apache-2.0)、libopenaptx (LGPL-2.1+, © 2017 Aurelien Jacobs, © 2018-2020 Pali Rohár)、Fraunhofer FDK AAC、Bluedroid SBC (Apache-2.0)、LHDC V5 编码器（Apache-2.0，源自 AOSP；FFT 来自 KISS FFT, BSD-3-Clause）、libopus (BSD-3-Clause)、liblc3 (Apache-2.0)、GPUI 以及其他 Rust 库。许可证文本位于程序所在位置的 \"licenses\" 文件夹中。",
+  "help.third_party": "Includes BTstack (non-commercial use only), libldac (Apache-2.0), Fraunhofer FDK AAC (no patent license), Bluedroid SBC (Apache-2.0), liblc3 (Apache-2.0), and open-source Rust libraries. See NOTICE and THIRD_PARTY_NOTICES.md in the repository for full license terms.",
   "ui.settings.core_version": "核心 %s",
   "dbgc.col_step": "步骤",
   "dbgc.col_status": "状态",

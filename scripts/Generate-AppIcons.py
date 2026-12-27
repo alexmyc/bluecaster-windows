@@ -1,154 +1,154 @@
-"""Generates the Bluetooth Hi-Fi master logo PNG and multi-resolution Windows .ico
-(16, 20, 24, 32, 48, 256 px) from <workspace>/assets/bluetooth_hifi_logo.png
-(or an optional raw source artwork path), with a procedural fallback renderer if no
-source PNG exists yet.
+"""Generates the geometric BlueCaster Hi-Fi master logo PNG and multi-resolution
+Windows .ico files with zero text or trademarked emblems.
+
+Writes strictly inside the repository root (parent of `scripts/`):
+  - assets/bluetooth_hifi_logo.png (256x256)
+  - assets/bluetooth_hifi.ico      (16, 20, 24, 32, 48, 64, 128, 256 px)
+  - app/resources/app.ico          (embedded EXE & tray resource 101)
 """
-import io
+
+from __future__ import annotations
+
 import math
-import struct
-import sys
 from pathlib import Path
+from PIL import Image, ImageDraw, ImageFilter
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
+REPO_ROOT = Path(__file__).resolve().parent.parent
+OUT_LOGO = REPO_ROOT / "assets" / "bluetooth_hifi_logo.png"
+OUT_ICO = REPO_ROOT / "assets" / "bluetooth_hifi.ico"
+OUT_APP_ICO = REPO_ROOT / "app" / "resources" / "app.ico"
 
-ROOT = Path(__file__).resolve().parent.parent
-ASSETS_DIR = ROOT / "assets"
-LOGO_PNG = ASSETS_DIR / "bluetooth_hifi_logo.png"
-ASSETS_ICO = ASSETS_DIR / "bluetooth_hifi.ico"
-CORE_ICO = ROOT / "repo" / "app" / "resources" / "app.ico"
-
-SIZES = [16, 20, 24, 32, 48, 256]
+ICO_SIZES = [(16, 16), (20, 20), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
 
 
-def crop_nano_banana_squircle(src_path: Path, out_size: int = 512) -> Image.Image:
-    """Extracts the glowing dark rounded-square glass tile from the 1024x1024
-    Nano Banana logo with smooth supersampled transparent corners."""
-    raw = Image.open(src_path).convert("RGBA")
-    w, h = raw.size
-    # If already RGBA with transparent corners, normalize to square directly
-    alpha_extrema = raw.getchannel("A").getextrema()
-    if alpha_extrema[0] < 240:
-        return raw.resize((out_size, out_size), Image.LANCZOS)
+def lerp(a: float, b: float, t: float) -> float:
+    return a + (b - a) * max(0.0, min(1.0, t))
 
-    # Detect outer glass rim along center axes (fallback to measured 122..890 bounds)
-    px = raw.load()
-    mid_y, mid_x = h // 2, w // 2
-    left = next((x for x in range(w // 2) if sum(px[x, mid_y][:3]) > 210), int(w * 0.119))
-    right = next((x for x in range(w - 1, w // 2, -1) if sum(px[x, mid_y][:3]) > 210), int(w * 0.869))
-    top = next((y for y in range(h // 2) if sum(px[mid_x, y][:3]) > 210), int(h * 0.128))
-    bot = next((y for y in range(h - 1, h // 2, -1) if sum(px[mid_x, y][:3]) > 210), int(h * 0.868))
 
-    # Centered square bounding the glass tile cleanly
-    cx = (left + right) / 2.0
-    cy = (top + bot) / 2.0
-    side = max(right - left, bot - top) + 4
-    half = side / 2.0
-    box = (
-        max(0, int(round(cx - half))),
-        max(0, int(round(cy - half))),
-        min(w, int(round(cx + half))),
-        min(h, int(round(cy + half))),
+def lerp_rgb(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    return (
+        int(round(lerp(c1[0], c2[0], t))),
+        int(round(lerp(c1[1], c2[1], t))),
+        int(round(lerp(c1[2], c2[2], t))),
     )
-    cropped = raw.crop(box).resize((out_size, out_size), Image.LANCZOS)
 
-    # Smooth 4x supersampled rounded-square alpha mask matching the glass squircle rim
-    ss = 4
-    n = out_size * ss
-    pad = int(round(n * 0.015))
-    radius = int(round((n - 2 * pad) * 0.195))
-    mask_hi = Image.new("L", (n, n), 0)
-    ImageDraw.Draw(mask_hi).rounded_rectangle(
-        [pad, pad, n - 1 - pad, n - 1 - pad], radius=radius, fill=255
+
+def rounded_rect_mask(size: int, pad: int, radius: int) -> Image.Image:
+    mask = Image.new("L", (size, size), 0)
+    d = ImageDraw.Draw(mask)
+    d.rounded_rectangle([pad, pad, size - pad - 1, size - pad - 1], radius=radius, fill=255)
+    return mask
+
+
+def draw_thick_arc(
+    draw: ImageDraw.ImageDraw,
+    cx: float,
+    cy: float,
+    radius: float,
+    width: float,
+    start_deg: float,
+    end_deg: float,
+    color: tuple[int, int, int, int],
+) -> None:
+    bbox = [cx - radius, cy - radius, cx + radius, cy + radius]
+    draw.arc(bbox, start=start_deg, end=end_deg, fill=color, width=int(round(width)))
+    # Smooth round end-caps for clean downsampling at 16px-32px
+    r_mid = radius - width * 0.5
+    cap_r = width * 0.5
+    for deg in (start_deg, end_deg):
+        rad = math.radians(deg)
+        px = cx + r_mid * math.cos(rad)
+        py = cy + r_mid * math.sin(rad)
+        draw.ellipse([px - cap_r, py - cap_r, px + cap_r, py + cap_r], fill=color)
+
+
+def render_master(master_px: int = 1024) -> Image.Image:
+    # Dark cool slate rounded-square tile (#1A2332 -> #101620)
+    tile = Image.new("RGBA", (master_px, master_px), (0, 0, 0, 0))
+    bg_grad = Image.new("RGBA", (master_px, master_px), (0, 0, 0, 0))
+    px = bg_grad.load()
+    top_left = (28, 39, 56)
+    bot_right = (16, 22, 32)
+    denom = float(max(1, 2 * (master_px - 1)))
+    for y in range(master_px):
+        for x in range(master_px):
+            t = (x + y) / denom
+            r, g, b = lerp_rgb(top_left, bot_right, t)
+            px[x, y] = (r, g, b, 255)
+
+    pad = 56
+    radius = 224
+    mask = rounded_rect_mask(master_px, pad, radius)
+    tile.paste(bg_grad, (0, 0), mask)
+
+    # Subtle cyan/blue ambient backdrop glow inside tile
+    glow = Image.new("RGBA", (master_px, master_px), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    cx = cy = master_px * 0.5
+    gd.ellipse([cx - 320, cy - 300, cx + 320, cy + 300], fill=(0, 120, 215, 70))
+    gd.ellipse([cx - 190, cy - 190, cx + 190, cy + 190], fill=(56, 189, 248, 85))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=72))
+    glow_clipped = Image.new("RGBA", (master_px, master_px), (0, 0, 0, 0))
+    glow_clipped.paste(glow, (0, 0), mask)
+    tile = Image.alpha_composite(tile, glow_clipped)
+
+    # Crisp 1px/12px inner specular border around rounded tile
+    border_layer = Image.new("RGBA", (master_px, master_px), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(border_layer)
+    bd.rounded_rectangle(
+        [pad + 6, pad + 6, master_px - pad - 7, master_px - pad - 7],
+        radius=radius - 6,
+        outline=(125, 211, 252, 48),
+        width=12,
     )
-    mask = mask_hi.resize((out_size, out_size), Image.LANCZOS)
+    tile = Image.alpha_composite(tile, border_layer)
 
-    out = Image.new("RGBA", (out_size, out_size), (0, 0, 0, 0))
-    out.paste(cropped, (0, 0), mask)
-    return out
+    # Acoustic wave emblem glow halo
+    wave_glow = Image.new("RGBA", (master_px, master_px), (0, 0, 0, 0))
+    wgd = ImageDraw.Draw(wave_glow)
+    core_r = 76
+    wgd.ellipse([cx - core_r, cy - core_r, cx + core_r, cy + core_r], fill=(56, 189, 248, 170))
+    for rad, span in ((198, 42), (318, 48)):
+        draw_thick_arc(wgd, cx, cy, rad, 54, -span, span, (56, 189, 248, 150))
+        draw_thick_arc(wgd, cx, cy, rad, 54, 180 - span, 180 + span, (0, 120, 215, 150))
+    wave_glow = wave_glow.filter(ImageFilter.GaussianBlur(radius=22))
+    tile = Image.alpha_composite(tile, wave_glow)
 
+    # Sharp foreground geometric acoustic wave mark (zero text, zero runes)
+    fg = Image.new("RGBA", (master_px, master_px), (0, 0, 0, 0))
+    fgd = ImageDraw.Draw(fg)
+    # Central bright sky-blue capsule dot
+    dot_r = 68
+    fgd.ellipse([cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r], fill=(224, 242, 254, 255))
+    inner_r = 48
+    fgd.ellipse([cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r], fill=(56, 189, 248, 255))
 
-def procedural_fallback_logo(out_size: int = 512) -> Image.Image:
-    """Fallback dark rounded-square glowing wave emblem if logo PNG is missing."""
-    n = out_size
-    img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    pad = int(n * 0.03)
-    rad = int(n * 0.20)
-    d.rounded_rectangle([pad, pad, n - pad, n - pad], radius=rad, fill=(22, 29, 41, 255), outline=(120, 134, 152, 230), width=max(2, n // 128))
-    # Glowing amber -> cyan -> violet infinity wave ribbon
-    pts = []
-    for i in range(180):
-        t = (i / 179.0) * 2.0 * math.pi
-        denom = 1.0 + math.sin(t) ** 2
-        x = n * (0.5 + 0.30 * math.cos(t) / denom)
-        y = n * (0.43 + 0.26 * math.sin(t) * math.cos(t) / denom)
-        pts.append((x, y))
-    for i in range(len(pts) - 1):
-        frac = i / float(len(pts))
-        if frac < 0.5:
-            u = frac * 2.0
-            col = (int(245 + (60 - 245) * u), int(185 + (210 - 185) * u), int(75 + (255 - 75) * u), 255)
-        else:
-            u = (frac - 0.5) * 2.0
-            col = (int(60 + (165 - 60) * u), int(210 + (115 - 210) * u), int(255 + (245 - 255) * u), 255)
-        d.line([pts[i], pts[i + 1]], fill=col, width=max(6, n // 24))
-    return img
+    # Inner symmetric acoustic arcs (#38BDF8 sky blue)
+    draw_thick_arc(fgd, cx, cy, 198, 50, -40, 40, (56, 189, 248, 255))
+    draw_thick_arc(fgd, cx, cy, 198, 50, 140, 220, (56, 189, 248, 255))
 
+    # Outer symmetric acoustic arcs (#0078D7 Fluent blue)
+    draw_thick_arc(fgd, cx, cy, 318, 48, -46, 46, (29, 155, 240, 255))
+    draw_thick_arc(fgd, cx, cy, 318, 48, 134, 226, (29, 155, 240, 255))
 
-def render_size(master: Image.Image, size: int) -> Image.Image:
-    """Produces a crisp RGBA icon at `size` x `size` tuned for Windows DPI."""
-    if size <= 24:
-        # Gently brighten & sharpen small tray sizes so the glowing wave + LDAC stays vivid
-        boosted = ImageEnhance.Color(master).enhance(1.18)
-        boosted = ImageEnhance.Contrast(boosted).enhance(1.12)
-        small = boosted.resize((size, size), Image.LANCZOS)
-        return small.filter(ImageFilter.UnsharpMask(radius=0.7, percent=85, threshold=2))
-    img = master.resize((size, size), Image.LANCZOS)
-    if size < 256:
-        img = img.filter(ImageFilter.UnsharpMask(radius=0.8, percent=55, threshold=2))
-    return img
-
-
-def png_bytes(im: Image.Image) -> bytes:
-    buf = io.BytesIO()
-    im.save(buf, "PNG", optimize=True)
-    return buf.getvalue()
-
-
-def write_ico(path: Path, images: dict[int, Image.Image]) -> None:
-    blobs = [(s, png_bytes(images[s])) for s in SIZES]
-    out = bytearray(struct.pack("<HHH", 0, 1, len(blobs)))
-    off = 6 + 16 * len(blobs)
-    for s, blob in blobs:
-        dim = 0 if s >= 256 else s
-        out += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(blob), off)
-        off += len(blob)
-    for _, blob in blobs:
-        out += blob
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(bytes(out))
+    tile = Image.alpha_composite(tile, fg)
+    return tile.resize((256, 256), Image.Resampling.LANCZOS)
 
 
 def main() -> None:
-    ASSETS_DIR.mkdir(parents=True, exist_ok=True)
-    raw_arg = Path(sys.argv[1]) if len(sys.argv) > 1 else None
-    if raw_arg and raw_arg.is_file():
-        master = crop_nano_banana_squircle(raw_arg, 512)
-        master.save(LOGO_PNG, "PNG", optimize=True)
-        print(f"[OK] Saved processed 512x512 logo PNG to {LOGO_PNG}")
-    elif LOGO_PNG.is_file():
-        master = crop_nano_banana_squircle(LOGO_PNG, 512)
-        master.save(LOGO_PNG, "PNG", optimize=True)
-        print(f"[OK] Loaded logo PNG from {LOGO_PNG}")
-    else:
-        master = procedural_fallback_logo(512)
-        master.save(LOGO_PNG, "PNG", optimize=True)
-        print(f"[OK] Generated fallback logo PNG at {LOGO_PNG}")
+    OUT_LOGO.parent.mkdir(parents=True, exist_ok=True)
+    OUT_APP_ICO.parent.mkdir(parents=True, exist_ok=True)
 
-    images = {s: render_size(master, s) for s in SIZES}
-    write_ico(ASSETS_ICO, images)
-    write_ico(CORE_ICO, images)
-    print(f"[OK] Wrote multi-resolution ICO ({SIZES}) to {ASSETS_ICO} and {CORE_ICO}")
+    logo = render_master(1024)
+    logo.save(OUT_LOGO, format="PNG")
+    # Save multi-resolution ICO with high-quality LANCZOS downscales from the 256px logo
+    frames = [logo.resize(sz, Image.Resampling.LANCZOS) for sz in ICO_SIZES]
+    frames[-1].save(OUT_ICO, format="ICO", append_images=frames[:-1])
+    frames[-1].save(OUT_APP_ICO, format="ICO", append_images=frames[:-1])
+
+    print(f"Generated {OUT_LOGO} ({OUT_LOGO.stat().st_size} bytes)")
+    print(f"Generated {OUT_ICO} ({OUT_ICO.stat().st_size} bytes)")
+    print(f"Generated {OUT_APP_ICO} ({OUT_APP_ICO.stat().st_size} bytes)")
 
 
 if __name__ == "__main__":

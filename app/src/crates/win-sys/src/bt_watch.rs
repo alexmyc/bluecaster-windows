@@ -717,7 +717,7 @@ fn run_watcher_thread(
         CreateWindowExW(
             Default::default(),
             &class_name,
-            &HSTRING::from("Bluetooth Hi-Fi Native BT Watcher"),
+            &HSTRING::from("BlueCaster Hi-Fi Native BT Watcher"),
             WS_OVERLAPPED,
             0,
             0,

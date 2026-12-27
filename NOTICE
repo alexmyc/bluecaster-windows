@@ -1,4 +1,4 @@
-BlueCaster for Windows (Bluetooth Hi-Fi)
+BlueCaster for Windows (BlueCaster Hi-Fi)
 Copyright (c) 2026 Seiya Funaoka (Upstream BlueCaster)
 Copyright (c) 2026 BlueCaster for Windows Contributors
 
@@ -32,12 +32,24 @@ IMPORTANT THIRD-PARTY BINARY & PATENT NOTICES
    Not bundled in source or release archives; optionally downloaded on demand
    with SHA-256 verification by scripts/Install-VirtualAudioEndpoint.ps1.
 
+FIRMWARE NOTICE
+===============
+This software may read firmware from vendor Bluetooth drivers already
+installed on your PC, or download Realtek firmware from the `linux-firmware`
+project, to initialize your own adapter. No firmware is distributed with this
+project. Vendor license terms apply.
+
 TRADEMARK DISCLAIMER
 ====================
 LDAC is a trademark of Sony Group Corporation. Bluetooth is a registered
 trademark of Bluetooth SIG, Inc. This independent open-source project is NOT
 certified by, endorsed by, or affiliated with Sony Group Corporation,
 Bluetooth SIG, Inc., Fraunhofer-Gesellschaft, or VB-Audio Software.
+
+Intel, Logitech, Qualcomm, aptX, MediaTek, Realtek, Broadcom, Microsoft, Sony,
+LDAC, Bluetooth, Japan Audio Society marks, and all product names belong to
+their respective owners and are used only to describe compatibility. No
+endorsement is implied.
 
 See THIRD_PARTY_NOTICES.md and THIRD_PARTY_LICENSES.md for complete legal
 notices and full third-party license texts.

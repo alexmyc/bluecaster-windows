@@ -77,38 +77,41 @@ jobs:
             }
           }
 
-      - name: Package zip archive, CycloneDX SBOM, and SHA256SUMS.txt
+      - name: Package source archive, CycloneDX SBOM, and SHA256SUMS.txt
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $tag = $env:RELEASE_TAG
           $distDir = Join-Path $PWD "dist"
-          $stageDir = Join-Path $PWD "stage_pkg"
           if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
-          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
-          New-Item -ItemType Directory -Force -Path $distDir, $stageDir | Out-Null
-          New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "scripts"), (Join-Path $stageDir "config") | Out-Null
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
-          # Binaries
-          Copy-Item -Path "target\release\bluecaster-core.exe" -Destination $stageDir -Force
-          Copy-Item -Path "target\release\bluecaster-driver.exe" -Destination $stageDir -Force
-
-          # Portable scripts & sanitized example configs
-          Copy-Item -Path "scripts\*" -Destination (Join-Path $stageDir "scripts") -Recurse -Force
-          Copy-Item -Path "config\*.example.json" -Destination (Join-Path $stageDir "config") -Force
-
-          # Documentation, license, and non-commercial notice files
+          # Verify required documentation, license, and non-commercial notice files exist
           foreach ($f in @("README.md", "CHANGELOG.md", "SECURITY.md", "LICENSE", "LICENSE-APACHE", "LICENSE-MIT", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.md", "NOTICE")) {
             if (-not (Test-Path $f)) { throw "Missing required release file: $f" }
-            Copy-Item -Path $f -Destination $stageDir -Force
           }
 
-          # Zip archive
-          $zipName = "bluecaster-$tag-windows-x64.zip"
+          # Source-only release archive (no compiled executables or binary codec blobs)
+          $zipName = "bluecaster-$tag-source.zip"
           $zipPath = Join-Path $distDir $zipName
-          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
+          & git archive --format=zip "--prefix=bluecaster-$tag-source/" -o $zipPath HEAD
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $zipPath)) {
+            throw "git archive failed for source release archive ($zipPath)"
+          }
 
-          # CycloneDX 1.5 JSON SBOM from locked cargo metadata + C/C++ submodules
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $forbidden = @($archive.Entries | Where-Object { $_.FullName -match '\.(exe|dll|pdb|lib)$' } | Select-Object -ExpandProperty FullName)
+            if ($forbidden.Count -gt 0) {
+              throw ("Source release archive must not contain compiled binaries: " + ($forbidden -join ", "))
+            }
+            Write-Host ("Verified source-only archive ({0} entries, 0 binaries): {1}" -f $archive.Entries.Count, $zipName)
+          } finally {
+            $archive.Dispose()
+          }
+
+          # CycloneDX 1.5 JSON SBOM from locked cargo metadata + C/C++ third-party components
           $metaRaw = (cargo metadata --locked --format-version 1) -join "`n"
           if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
           $meta = $metaRaw | ConvertFrom-Json
@@ -157,13 +160,11 @@ jobs:
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText($sbomPath, (($sbom | ConvertTo-Json -Depth 8) + "`n"), $utf8NoBom)
 
-          # SHA256SUMS.txt
+          # SHA256SUMS.txt (source archive and SBOM only)
           $sumLines = New-Object System.Collections.Generic.List[string]
           foreach ($item in @(
             @{ Path = $zipPath; Name = $zipName },
-            @{ Path = $sbomPath; Name = "sbom.json" },
-            @{ Path = "target\release\bluecaster-core.exe"; Name = "bluecaster-core.exe" },
-            @{ Path = "target\release\bluecaster-driver.exe"; Name = "bluecaster-driver.exe" }
+            @{ Path = $sbomPath; Name = "sbom.json" }
           )) {
             $h = (Get-FileHash -LiteralPath $item.Path -Algorithm SHA256).Hash.ToLowerInvariant()
             $sumLines.Add("$h  $($item.Name)")
@@ -179,11 +180,11 @@ jobs:
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: "BlueCaster for Windows ${{ env.RELEASE_TAG }}"
+          name: "BlueCaster Hi-Fi ${{ env.RELEASE_TAG }} (Source Release)"
           body_path: CHANGELOG.md
           overwrite_files: true
           fail_on_unmatched_files: true
           files: |
-            dist/bluecaster-${{ env.RELEASE_TAG }}-windows-x64.zip
+            dist/bluecaster-${{ env.RELEASE_TAG }}-source.zip
             dist/SHA256SUMS.txt
             dist/sbom.json

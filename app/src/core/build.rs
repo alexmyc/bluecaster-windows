@@ -19,7 +19,7 @@ fn main() {
     }
     embed_resource::compile("resources/core.rc", embed_resource::NONE).manifest_required().unwrap();
     let rc = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("version.rc");
-    std::fs::write(&rc, version_rc("bluecaster-core.exe", "Bluetooth Hi-Fi")).unwrap();
+    std::fs::write(&rc, version_rc("bluecaster-core.exe", "BlueCaster Hi-Fi")).unwrap();
     embed_resource::compile(&rc, embed_resource::NONE).manifest_optional().unwrap();
     println!("cargo:rerun-if-changed=resources/core.rc");
     println!("cargo:rerun-if-changed=../../resources/app.ico");

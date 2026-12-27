@@ -3328,7 +3328,7 @@ impl CoreState {
         let base = if streaming {
             bluecaster_core::messages::translate(&lang, "tray.tooltip_streaming", "BlueCaster - Connected")
         } else if connecting {
-            "Bluetooth Hi-Fi - Connecting".to_string()
+            "BlueCaster Hi-Fi - Connecting".to_string()
         } else {
             bluecaster_core::messages::translate(&lang, "tray.tooltip_idle", "BlueCaster - Idle")
         };
@@ -4053,7 +4053,7 @@ impl CoreState {
         let came = (!vb_missing && !was.vb) || (!hifi_missing && !was.hifi);
         let flags_changed = (vb_missing, hifi_missing) != (s.awaiting_vb_cable, s.awaiting_hifi_cable);
         let mut list = profiles::load(&self.config_dir());
-        // Protect managed `CABLE In 16ch` / `Bluetooth Hi-Fi` virtual playback
+        // Protect managed `CABLE In 16ch` / `BlueCaster Hi-Fi` virtual playback
         // profiles (`headset_mic = off`): upstream `watch_cables` assumes a lone
         // VB-CABLE is reserved for a headset microphone and would otherwise
         // rewrite `capture_mode: "virtual"` into `"output"` or `"loopback"`

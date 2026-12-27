@@ -998,11 +998,13 @@ pub fn is_hifi_cable(name: &str) -> bool {
 }
 
 /// VB-CABLE's playback side ("CABLE Input", "CABLE In 16ch", or dynamically
-/// branded "<Headphone> (Bluetooth Hi-Fi)" / "Bluetooth Hi-Fi Headphones"):
+/// branded "<Headphone> (BlueCaster Hi-Fi)" / "BlueCaster Hi-Fi Headphones"):
 /// a virtual playback cable that is not the Hi-Fi Cable.
 pub fn is_vb_cable(name: &str, is_virtual: bool) -> bool {
     let n = name.to_lowercase();
-    is_virtual && (n.contains("cable") || n.contains("bluetooth hi-fi")) && !is_hifi_cable(name)
+    is_virtual
+        && (n.contains("cable") || n.contains("bluecaster hi-fi") || n.contains("bluetooth hi-fi"))
+        && !is_hifi_cable(name)
 }
 
 /// One of VB-Audio's cables Windows has: its playback endpoint

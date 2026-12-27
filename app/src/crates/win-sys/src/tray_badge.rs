@@ -84,7 +84,7 @@ pub fn status_badge_rgba(
 }
 
 /// Exact status indicator LED colors shared across the dynamic tray icon corner
-/// dot and the Bluetooth Hi-Fi tray flyout header.
+/// dot and the BlueCaster Hi-Fi tray flyout header.
 pub const LED_LDAC_990: [u8; 3] = [0x22, 0xC5, 0x5E]; // #22C55E Green
 pub const LED_SBC_XQ: [u8; 3] = [0xF5, 0x9E, 0x0B]; // #F59E0B Yellow / Amber
 pub const LED_LDAC_660: [u8; 3] = LED_SBC_XQ; // Alias retained for legacy CLI --quality sq

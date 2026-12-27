@@ -1573,7 +1573,7 @@
   "error.driver_rollback_failed": "變更驅動程式失敗，而且無法將介面卡還原為原始驅動程式。請拔下介面卡後重新插入。如果仍無法運作，請重新啟動 Windows。",
   "ui.v1_running.title": "另一個 BlueCaster 正在執行",
   "ui.v1_running.text": "兩個 BlueCaster 無法共用藍牙介面卡。請從另一個 BlueCaster 的系統匣圖示將其結束。",
-  "help.third_party": "另包含 libldac (Apache-2.0)、libopenaptx (LGPL-2.1+, © 2017 Aurelien Jacobs, © 2018-2020 Pali Rohár)、Fraunhofer FDK AAC、Bluedroid SBC (Apache-2.0)、LHDC V5 編碼器 (Apache-2.0，衍生自 AOSP；FFT 來自 KISS FFT，BSD-3-Clause)、libopus (BSD-3-Clause)、liblc3 (Apache-2.0)、GPUI 以及其他 Rust 程式庫。授權條款全文位於程式所在位置的 \"licenses\" 資料夾中。",
+  "help.third_party": "Includes BTstack (non-commercial use only), libldac (Apache-2.0), Fraunhofer FDK AAC (no patent license), Bluedroid SBC (Apache-2.0), liblc3 (Apache-2.0), and open-source Rust libraries. See NOTICE and THIRD_PARTY_NOTICES.md in the repository for full license terms.",
   "ui.settings.core_version": "核心 %s",
   "dbgc.col_step": "步驟",
   "dbgc.col_status": "狀態",

@@ -624,8 +624,8 @@ impl LdacConfig {
         p.bit_depth = self.audio.bit_depth;
         if let Some((id, _raw_name)) = virtual_ep {
             // Independent virtual playback endpoint anchored by stable MMDevice ID;
-            // dynamically named `<Headphone> (Bluetooth Hi-Fi)` while active and
-            // restored to `Bluetooth Hi-Fi Headphones` before hiding on disconnect.
+            // dynamically named `<Headphone> (BlueCaster Hi-Fi)` while active and
+            // restored to `BlueCaster Hi-Fi Headphones` before hiding on disconnect.
             p.capture_mode = "virtual".into();
             p.audio_device_id = id.clone();
             p.audio_device_name = audio_capture::format_dynamic_endpoint_name(&target.name);
@@ -725,7 +725,7 @@ pub enum WatchdogStatus {
     DirtyJournal { state: String, instance_id: String },
     /// Transactional WAL driver journal is corrupted or unreadable (refusing silent overwrite).
     CorruptJournal(String),
-    /// Adapter is currently bound to WinUSB outside an active Bluetooth Hi-Fi session.
+    /// Adapter is currently bound to WinUSB outside an active BlueCaster Hi-Fi session.
     StrandedOnWinUsb,
     /// Adapter is on an unexpected driver/version or missing pinned LowerFilters.
     UnexpectedDriver {
@@ -1644,7 +1644,7 @@ impl AutoSwitchMachine {
                     self.phase = SwitchPhase::NativeIdle;
                     self.set_mac_cooldown(&mac, now + self.reconnect_cooldown);
                     actions.push(SwitchAction::Notify(format!(
-                        "Bluetooth Hi-Fi switch aborted ({reason}); staying on native Windows Bluetooth"
+                        "BlueCaster Hi-Fi switch aborted ({reason}); staying on native Windows Bluetooth"
                     )));
                 }
             }

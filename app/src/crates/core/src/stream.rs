@@ -1181,7 +1181,7 @@ impl DefaultDeviceGuard {
             restore = audio_capture::pick_non_virtual_fallback_render_device(Some(id));
         }
         if is_cable_16ch {
-            // Dynamically rename virtual endpoint to `<Headphone> (Bluetooth Hi-Fi)`,
+            // Dynamically rename virtual endpoint to `<Headphone> (BlueCaster Hi-Fi)`,
             // unhide it, enforce 2ch 24-bit 48000 Hz stereo format, and keep inferior CABLE Input hidden.
             if let Err(e) = audio_capture::activate_vb_cable_16ch(id, headphone_name) {
                 tracing::warn!("virtual audio: failed to unhide/prepare {display_name}: {e}");
@@ -1204,7 +1204,7 @@ impl DefaultDeviceGuard {
 }
 
 /// RAII shared-mode `CAudioLimiter` protection for our independent virtual
-/// headphone endpoint (`<Headphone> (Bluetooth Hi-Fi)`).
+/// headphone endpoint (`<Headphone> (BlueCaster Hi-Fi)`).
 ///
 /// Caps active shared-mode app sessions on the virtual endpoint to `-0.265 dBFS`
 /// (`SHARED_LIMITER_HEADROOM_SCALAR = 0.97`), keeping `0 dBFS` peaks strictly
@@ -2933,7 +2933,7 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
     }
 
     // Pause currently playing media ONCE cleanly *before* switching Windows'
-    // default playback endpoint to `<Headphone> (Bluetooth Hi-Fi)` or starting
+    // default playback endpoint to `<Headphone> (BlueCaster Hi-Fi)` or starting
     // WASAPI loopback capture, so zero live PCM ever enters the headphone audio
     // path on connect. Skipped on intentional in-session codec switches (same
     // headphone MAC) and in dry-run / emulator tests.
@@ -3329,7 +3329,7 @@ fn session(inner: &Arc<Inner>, req: StreamRequest, again: &std::cell::Cell<bool>
     // ---- streaming ----
     // Hold an execution power request while streaming so Windows idle/USB power
     // management cannot throttle high-bitrate LDAC/AAC transfers; released on stop.
-    let _streaming_power = win_sys::qos::StreamingPowerGuard::acquire("Bluetooth Hi-Fi high-bitrate audio streaming");
+    let _streaming_power = win_sys::qos::StreamingPowerGuard::acquire("BlueCaster Hi-Fi high-bitrate audio streaming");
     let mut pipeline = Some(pipeline);
     // What the session captures: the request's until another source is chosen
     let mut current_source = source;

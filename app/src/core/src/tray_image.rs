@@ -1,5 +1,5 @@
-//! Dynamic Bluetooth Hi-Fi system tray icon renderer:
-//! - Standby / Idle: embedded Nano Banana `Bluetooth Hi-Fi` icon (resource 101)
+//! Dynamic BlueCaster Hi-Fi system tray icon renderer:
+//! - Standby / Idle: embedded geometric acoustic-wave `BlueCaster Hi-Fi` icon (resource 101)
 //! - Active `LDAC 990`: crisp white/black LDAC badge + Green (`#22C55E`) LED dot
 //! - Active `AAC VBR 5`: metallic silver-white AAC badge + Blue (`#0078D7`) LED dot
 //! - Active `SBC-XQ` / `SBC`: matte charcoal-black SBC badge + Amber (`#F59E0B`) LED dot
@@ -67,7 +67,7 @@ impl TrayBadge {
     }
 
     /// Exact status LED RGB color shared between the tray corner dot and the
-    /// `Bluetooth Hi-Fi` tray flyout header indicator:
+    /// `BlueCaster Hi-Fi` tray flyout header indicator:
     /// - `LDAC 990` -> Green (`#22C55E`)
     /// - `AAC VBR 5` -> Blue (`#0078D7`)
     /// - `SBC-XQ` / `SBC` -> Yellow / Amber (`#F59E0B`)
@@ -136,7 +136,7 @@ impl TrayImage {
 
 fn render_badge(size: u32, badge: &TrayBadge, light: bool) -> Option<Icon> {
     match badge {
-        // Standby / Idle: show the embedded Nano Banana Bluetooth Hi-Fi icon
+        // Standby / Idle: show the embedded geometric BlueCaster Hi-Fi icon
         TrayBadge::NativeIdle => {
             if let Some(icon) = app_icon(size) {
                 return Some(icon);

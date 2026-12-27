@@ -533,7 +533,7 @@ pub(crate) fn format_rich_tooltip(
 ) -> String {
     let text = if switching {
         let note = status_note.unwrap_or("Switching Bluetooth adapter...");
-        format!("Bluetooth Hi-Fi: Switching\n{note}")
+        format!("BlueCaster Hi-Fi: Switching\n{note}")
     } else if view.streaming {
         let dev = view.device_name.as_deref().or(view.active_profile.as_deref()).unwrap_or("Bluetooth Audio");
         let codec_line = format_codec_summary(view, true);
@@ -545,25 +545,25 @@ pub(crate) fn format_rich_tooltip(
         } else {
             "Vol: --".to_string()
         };
-        let full = format!("Bluetooth Hi-Fi: {dev} · {codec_line}\n{hid_line}\n{vol_str}");
+        let full = format!("BlueCaster Hi-Fi: {dev} · {codec_line}\n{hid_line}\n{vol_str}");
         if full.encode_utf16().count() <= TRAY_TOOLTIP_MAX_UTF16 {
             full
         } else {
             // Compact device name slightly while keeping codec, HID, and volume visible
             let short_dev = truncate_utf16(dev, 18);
             let short_hid = truncate_utf16(&hid_line, 34);
-            format!("Bluetooth Hi-Fi: {short_dev} · {codec_line}\n{short_hid} · {vol_str}")
+            format!("BlueCaster Hi-Fi: {short_dev} · {codec_line}\n{short_hid} · {vol_str}")
         }
     } else if is_connecting_state(view, status_note) {
         let dev = connecting_device_label(view, status_note);
         let (hid_line, _) = hid_summary_line(view, cfg, true);
-        format!("Bluetooth Hi-Fi: Connecting {dev}...\nPaging / handshaking (auto-rollback 12s)\n{hid_line}")
+        format!("BlueCaster Hi-Fi: Connecting {dev}...\nPaging / handshaking (auto-rollback 12s)\n{hid_line}")
     } else {
         let fallback_mode = cfg.native_bt_status_label();
         let mode = status_note.unwrap_or(fallback_mode.as_str());
         let auto = if auto_enabled { "Auto-Switch: On" } else { "Auto-Switch: Off" };
         let hid_name = cfg.ble_hid_devices.iter().find(|d| d.enabled).map(|d| d.name.as_str()).unwrap_or("Native");
-        format!("Bluetooth Hi-Fi: Standby\n{mode}\n{auto} · HID: {hid_name}")
+        format!("BlueCaster Hi-Fi: Standby\n{mode}\n{auto} · HID: {hid_name}")
     };
     truncate_utf16(&text, TRAY_TOOLTIP_MAX_UTF16)
 }
@@ -589,16 +589,16 @@ fn build_flyout_model(
     );
     let accent = badge.accent_rgb(light);
     let (title, subtitle) = if switching {
-        ("Bluetooth Hi-Fi · Switching".into(), status_note.unwrap_or("Handing off Bluetooth adapter cleanly").into())
+        ("BlueCaster Hi-Fi · Switching".into(), status_note.unwrap_or("Handing off Bluetooth adapter cleanly").into())
     } else if view.streaming {
         let dev = view.device_name.as_deref().or(view.active_profile.as_deref()).unwrap_or("Connected Headphones");
-        ("Bluetooth Hi-Fi Active".into(), format!("{dev} · {}", format_codec_summary(view, false)))
+        ("BlueCaster Hi-Fi Active".into(), format!("{dev} · {}", format_codec_summary(view, false)))
     } else if connecting {
         let dev = connecting_label.unwrap_or("Headphones");
-        ("Bluetooth Hi-Fi · Connecting".into(), format!("Connecting {dev}... (handshaking A2DP)"))
+        ("BlueCaster Hi-Fi · Connecting".into(), format!("Connecting {dev}... (handshaking A2DP)"))
     } else {
         let default_sub = cfg.native_bt_status_label();
-        ("Bluetooth Hi-Fi Standby".into(), status_note.map(str::to_owned).unwrap_or(default_sub))
+        ("BlueCaster Hi-Fi Standby".into(), status_note.map(str::to_owned).unwrap_or(default_sub))
     };
     let (hid_line, hid_connected) = hid_summary_line(view, cfg, false);
 
@@ -747,21 +747,21 @@ fn build_menu(
     let menu = Menu::new();
     let connecting = is_connecting_state(view, status_note);
     let status_text = if switching {
-        "Bluetooth Hi-Fi · Switching Adapter...".to_string()
+        "BlueCaster Hi-Fi · Switching Adapter...".to_string()
     } else if view.streaming {
         let dev = view.device_name.as_deref().unwrap_or("Audio");
-        format!("Bluetooth Hi-Fi · {dev} ({})", format_codec_summary(view, true))
+        format!("BlueCaster Hi-Fi · {dev} ({})", format_codec_summary(view, true))
     } else if connecting {
         let dev = connecting_device_label(view, status_note);
-        format!("Bluetooth Hi-Fi · Connecting {dev}...")
+        format!("BlueCaster Hi-Fi · Connecting {dev}...")
     } else {
-        "Bluetooth Hi-Fi · Standby".to_string()
+        "BlueCaster Hi-Fi · Standby".to_string()
     };
     // 1. Disabled status header
     let _ = menu.append(&MenuItem::with_id("status", status_text, false, None));
     let _ = menu.append(&PredefinedMenuItem::separator());
     // 2. Bold default primary action (Win32 SetMenuDefaultItem at index 2)
-    let _ = menu.append(&MenuItem::with_id("open_flyout", "Open Bluetooth Hi-Fi Control...", true, None));
+    let _ = menu.append(&MenuItem::with_id("open_flyout", "Open BlueCaster Hi-Fi Control...", true, None));
     let _ = menu.append(&PredefinedMenuItem::separator());
     // 3. Fixed 3-codec selector (`LDAC 990` | `AAC VBR 5` | `SBC-XQ`)
     let selected = selected_codec_for_ui(view, cfg);
@@ -809,7 +809,7 @@ fn build_menu(
     let _ = menu.append(&PredefinedMenuItem::separator());
     // 6. Exit
     let _ = menu.append(&MenuItem::with_id("exit", "Exit", true, None));
-    // Mark "Open Bluetooth Hi-Fi Control..." (pos 2) bold per Windows notification-area guidelines
+    // Mark "Open BlueCaster Hi-Fi Control..." (pos 2) bold per Windows notification-area guidelines
     let _ = win_sys::window::set_default_menu_item(menu.hpopupmenu(), 2);
     menu
 }
@@ -1784,7 +1784,7 @@ pub fn run(args: &[String]) -> i32 {
         match event {
             TaoEvent::NewEvents(StartCause::Init) => {
                 let v = view.clone().unwrap_or(TrayView {
-                    tooltip: "Bluetooth Hi-Fi: Standby".into(),
+                    tooltip: "BlueCaster Hi-Fi: Standby".into(),
                     language: "en".into(),
                     ..TrayView::default()
                 });
@@ -2379,7 +2379,7 @@ fn run_auto_switch_loop(
     let proxy_key_sync = proxy.clone();
     crate::driver::set_key_sync_pre_uac_hook(move |msg| {
         let _ = proxy_key_sync.send_event(UserEvent::Balloon(BalloonRequest {
-            title: "Bluetooth Hi-Fi — Syncing Pairing Keys".into(),
+            title: "BlueCaster Hi-Fi — Syncing Pairing Keys".into(),
             text: msg.to_string(),
             url: None,
         }));
@@ -2403,7 +2403,7 @@ fn run_auto_switch_loop(
                         Ok(_) => {
                             tracing::info!("boot watchdog: recovered dirty driver journal cleanly");
                             send_balloon(
-                                "Bluetooth Hi-Fi Watchdog",
+                                "BlueCaster Hi-Fi Watchdog",
                                 format!("Recovered native Windows Bluetooth ({adapter_label}) after unexpected exit"),
                             );
                             send_ui(&sm, Some(native_status_label.clone()));
@@ -2411,7 +2411,7 @@ fn run_auto_switch_loop(
                         Err(e) => {
                             tracing::error!("boot watchdog: dirty journal recovery failed ({})", e.code);
                             send_balloon(
-                                "Bluetooth Hi-Fi Watchdog",
+                                "BlueCaster Hi-Fi Watchdog",
                                 "Driver journal recovery failed — click Restore Native BT or run the emergency restore script"
                                     .into(),
                             );
@@ -2446,7 +2446,7 @@ fn run_auto_switch_loop(
                                 send_ui(&sm, Some(note));
                             } else {
                                 send_balloon(
-                                    "Bluetooth Hi-Fi Watchdog",
+                                    "BlueCaster Hi-Fi Watchdog",
                                     format!("Restored {adapter_label} to native Windows Bluetooth"),
                                 );
                                 send_ui(&sm, Some(native_status_label.clone()));
@@ -2456,7 +2456,7 @@ fn run_auto_switch_loop(
                             tracing::error!("boot watchdog: adapter restore failed ({})", e.code);
                             if take_key_sync_ui_note(&send_balloon, false).is_none() {
                                 send_balloon(
-                                    "Bluetooth Hi-Fi Watchdog",
+                                    "BlueCaster Hi-Fi Watchdog",
                                     "Bluetooth adapter stranded on WinUSB — click Restore Native BT".into(),
                                 );
                             }
@@ -2505,7 +2505,7 @@ fn run_auto_switch_loop(
     };
     if !cfg.auto_switch.dry_run {
         tracing::info!(
-            "ldac_auto: Standby monitor active — background BT probes ignored when PC is silent (switches to Bluetooth Hi-Fi only on sustained PC audio or explicit tray Connect; early pre-endpoint pause={})",
+            "ldac_auto: Standby monitor active — background BT probes ignored when PC is silent (switches to BlueCaster Hi-Fi only on sustained PC audio or explicit tray Connect; early pre-endpoint pause={})",
             bt_watcher.is_some()
         );
     }
@@ -2700,7 +2700,7 @@ fn run_auto_switch_loop(
                     send_balloon(
                         "Adapter Verified",
                         format!(
-                            "{adapter_label} is active in Bluetooth Hi-Fi WinUSB mode. {backup_note} Click Restore Native BT when done."
+                            "{adapter_label} is active in BlueCaster Hi-Fi WinUSB mode. {backup_note} Click Restore Native BT when done."
                         ),
                     );
                 }
@@ -3013,7 +3013,7 @@ fn run_auto_switch_loop(
                 // `<Device> Stereo` / `<Device> Hands-Free` in Windows' "Select playback
                 // device" menu while playing on wired earphones/Speakers. Because the
                 // shield bounced default output back to wired earphones/Speakers to
-                // prevent any loud blast, hand off immediately to `Bluetooth Hi-Fi`!
+                // prevent any loud blast, hand off immediately to `BlueCaster Hi-Fi`!
                 if sm.active_target().is_none() && sm.auto_enabled && !cfg.auto_switch.dry_run {
                     let now = Instant::now();
                     if sm.in_post_restore_settle(now) {
@@ -3361,7 +3361,7 @@ fn execute_auto_actions(
         match action {
             SwitchAction::Notify(msg) => {
                 tracing::info!("ldac_auto: {msg}");
-                send_balloon("Bluetooth Hi-Fi", msg);
+                send_balloon("BlueCaster Hi-Fi", msg);
             }
             SwitchAction::SwitchToWinUsbAndConnect(target) => {
                 send_ui(sm, Some(format!("Switching for {}...", target.name)));
@@ -3439,7 +3439,7 @@ fn execute_auto_actions(
             }
             SwitchAction::StartLdacStream(target) => {
                 send_ui(sm, Some(format!("Connecting {}...", target.name)));
-                // Pre-stage `<Headphone> (Bluetooth Hi-Fi)` in parallel while BTstack
+                // Pre-stage `<Headphone> (BlueCaster Hi-Fi)` in parallel while BTstack
                 // initializes HCI & pages the headphone (saves ~250-300 ms on t2->t3
                 // without changing Windows' default output until A2DP connects).
                 if !cfg.auto_switch.dry_run {
@@ -3452,7 +3452,7 @@ fn execute_auto_actions(
                         .ok();
                 }
                 // Self-heal profiles.json before starting so the stream ALWAYS
-                // targets our dedicated `CABLE In 16ch` / `<Headphone> (Bluetooth Hi-Fi)`
+                // targets our dedicated `CABLE In 16ch` / `<Headphone> (BlueCaster Hi-Fi)`
                 // virtual endpoint and never a stale native BT or speaker fallback.
                 if let Ok(live_cfg) = cfg_arc.lock() {
                     let _ = live_cfg.sync_to_data_dir(&state.config_dir());
@@ -3735,17 +3735,17 @@ mod tests {
         let tip = format_rich_tooltip(&active, &cfg, true, false, None);
         assert!(tip.encode_utf16().count() <= TRAY_TOOLTIP_MAX_UTF16, "len={} tip={tip:?}", tip.encode_utf16().count());
         assert!(
-            tip.starts_with("Bluetooth Hi-Fi:")
+            tip.starts_with("BlueCaster Hi-Fi:")
                 && tip.contains("LDAC 990k")
                 && tip.contains("MX Master 3")
                 && tip.contains("76%"),
             "{tip}"
         );
         let m990 = build_flyout_model(&active, &cfg, true, false, None, true, None);
-        assert_eq!(m990.title, "Bluetooth Hi-Fi Active");
+        assert_eq!(m990.title, "BlueCaster Hi-Fi Active");
         assert_eq!(m990.status_accent, [0x22, 0xC5, 0x5E]);
         assert!(m990.auto_paused_banner);
-        assert_eq!(m990.devices[0].output_label.as_deref(), Some("Output: Technics EAH-AZ80 (Bluetooth Hi-Fi)"));
+        assert_eq!(m990.devices[0].output_label.as_deref(), Some("Output: Technics EAH-AZ80 (BlueCaster Hi-Fi)"));
         assert!(m990.devices[0].active);
         assert!(!m990.devices[0].disconnecting);
         assert!(m990.devices[1].output_label.is_none());
@@ -3805,7 +3805,7 @@ mod tests {
         let tip_aac = format_rich_tooltip(&aac, &cfg, true, false, None);
         assert!(tip_aac.encode_utf16().count() <= TRAY_TOOLTIP_MAX_UTF16);
         assert!(
-            tip_aac.starts_with("Bluetooth Hi-Fi:") && tip_aac.contains("AAC VBR 5") && tip_aac.contains("Muted"),
+            tip_aac.starts_with("BlueCaster Hi-Fi:") && tip_aac.contains("AAC VBR 5") && tip_aac.contains("Muted"),
             "{tip_aac}"
         );
         let maac = build_flyout_model(&aac, &cfg, true, false, None, false, None);
@@ -3826,7 +3826,7 @@ mod tests {
         assert!(tip_conn.contains("Connecting Sony WH-1000XM4...") && !tip_conn.contains("Active"), "{tip_conn}");
         let mconn =
             build_flyout_model(&connecting, &cfg, true, false, Some("Connecting Sony WH-1000XM4..."), true, None);
-        assert_eq!(mconn.title, "Bluetooth Hi-Fi · Connecting");
+        assert_eq!(mconn.title, "BlueCaster Hi-Fi · Connecting");
         assert!(mconn.subtitle.contains("Connecting Sony WH-1000XM4..."));
         assert!(!mconn.streaming);
         assert!(!mconn.auto_paused_banner, "auto-pause banner only shows while streaming");
@@ -3838,13 +3838,13 @@ mod tests {
         let tip_idle = format_rich_tooltip(&idle, &cfg, true, false, Some("Native Windows BT"));
         assert!(tip_idle.encode_utf16().count() <= TRAY_TOOLTIP_MAX_UTF16);
         assert!(
-            tip_idle.starts_with("Bluetooth Hi-Fi: Standby")
+            tip_idle.starts_with("BlueCaster Hi-Fi: Standby")
                 && tip_idle.contains("Native Windows BT")
                 && tip_idle.contains("Auto-Switch: On"),
             "{tip_idle}"
         );
         let midle = build_flyout_model(&idle, &cfg, true, false, None, false, None);
-        assert_eq!(midle.title, "Bluetooth Hi-Fi Standby");
+        assert_eq!(midle.title, "BlueCaster Hi-Fi Standby");
         assert_eq!(midle.status_accent, [0x8A, 0x8A, 0x8A]);
     }
 

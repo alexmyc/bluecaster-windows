@@ -1,6 +1,6 @@
 # Third-Party Notices, Licenses, Patents & Trademarks
 
-This document lists every third-party library and external component actually compiled into, linked with, or optionally downloaded by **Bluetooth Hi-Fi** (`bluecaster-core.exe` and `bluecaster-driver.exe`), a lean Windows user-mode Bluetooth audio fork of [BlueCaster](https://github.com/SeiyaFunaokaJP/BlueCaster).
+This document lists every third-party library and external component actually compiled into, linked with, or optionally downloaded by **BlueCaster Hi-Fi** (`bluecaster-core.exe` and `bluecaster-driver.exe`), a lean Windows user-mode Bluetooth audio fork of [BlueCaster](https://github.com/SeiyaFunaokaJP/BlueCaster).
 
 > **Lean Build Pruning Note:** Compared to upstream BlueCaster, the following third-party codecs and desktop UI stacks are **excluded** from the Cargo workspace (`Cargo.toml` `exclude`), are **not** compiled, and are **not** linked into the binaries: `libopenaptx`, `lhdcv5-enc`, `opus`, `ssc-enc`, `aptx-adaptive`, GPUI (`gpui`), Fluent / Lucide icons, and `sign-update`. Only the active dependencies documented below are present in this build.
 
@@ -169,7 +169,11 @@ All Rust crate dependencies resolved in `Cargo.lock` (including `windows`, `toki
 
 ---
 
-## 9. Trademark & Non-Affiliation Disclaimers
+## 9. Firmware, Trademark & Non-Affiliation Disclaimers
+
+This software may read firmware from vendor Bluetooth drivers already installed on your PC, or download Realtek firmware from the `linux-firmware` project, to initialize your own adapter. No firmware is distributed with this project. Vendor license terms apply.
+
+Intel, Logitech, Qualcomm, aptX, MediaTek, Realtek, Broadcom, Microsoft, Sony, LDAC, Bluetooth, Japan Audio Society marks, and all product names belong to their respective owners and are used only to describe compatibility. No endorsement is implied.
 
 - **LDAC** and the **LDAC** logo are trademarks of **Sony Group Corporation**.
 - **Bluetooth** and the Bluetooth word mark/logos are registered trademarks owned by **Bluetooth SIG, Inc.**

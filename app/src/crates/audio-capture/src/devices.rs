@@ -234,7 +234,7 @@ fn is_hifi_cable_name(name: &str, adapter: Option<&str>) -> bool {
         || a.contains("hifi cable")
 }
 
-/// Dynamically renames a Windows MMDevice render endpoint (e.g. `Technics EAH-AZ80 (Bluetooth Hi-Fi)`).
+/// Dynamically renames a Windows MMDevice render endpoint (e.g. `Technics EAH-AZ80 (BlueCaster Hi-Fi)`).
 pub fn set_endpoint_friendly_name(id: &str, device_desc: &str, adapter_label: &str) -> Result<(), CaptureError> {
     if id.is_empty() {
         return Err(CaptureError::DeviceNotFound(String::new()));
@@ -250,8 +250,9 @@ pub fn set_endpoint_friendly_name(id: &str, device_desc: &str, adapter_label: &s
 }
 
 /// True for VB-Audio Virtual Cable's clean `CABLE In 16ch` render endpoint,
-/// including after Bluetooth Hi-Fi dynamically renames it to
-/// `<Headphone> (Bluetooth Hi-Fi)` or `Bluetooth Hi-Fi Headphones`.
+/// including after BlueCaster Hi-Fi dynamically renames it to
+/// `<Headphone> (BlueCaster Hi-Fi)` or `BlueCaster Hi-Fi Headphones` (plus legacy
+/// `Bluetooth Hi-Fi` naming).
 pub fn is_vb_cable_16ch(name: &str, short_name: Option<&str>, adapter_name: Option<&str>) -> bool {
     if is_hifi_cable_name(name, adapter_name) {
         return false;
@@ -270,8 +271,12 @@ pub fn is_vb_cable_16ch(name: &str, short_name: Option<&str>, adapter_name: Opti
     if is_16ch && is_vb_cable {
         return true;
     }
-    // Dynamically renamed Bluetooth Hi-Fi virtual playback endpoint
-    a == "bluetooth hi-fi"
+    // Dynamically renamed BlueCaster Hi-Fi virtual playback endpoint (plus legacy name)
+    a == "bluecaster hi-fi"
+        || n.contains("(bluecaster hi-fi)")
+        || s.contains("bluecaster hi-fi")
+        || n.contains("bluecaster hi-fi headphones")
+        || a == "bluetooth hi-fi"
         || n.contains("(bluetooth hi-fi)")
         || s.contains("bluetooth hi-fi")
         || n.contains("bluetooth hi-fi headphones")
@@ -329,8 +334,8 @@ pub fn pick_non_virtual_fallback_id(devices: &[DeviceInfo], exclude_id: Option<&
         .map(|d| d.id.clone())
 }
 
-/// Finds `CABLE In 16ch` (including when dynamically renamed to `<Headphone> (Bluetooth Hi-Fi)`
-/// or `Bluetooth Hi-Fi Headphones`) across both Active and Disabled states, using
+/// Finds `CABLE In 16ch` (including when dynamically renamed to `<Headphone> (BlueCaster Hi-Fi)`
+/// or `BlueCaster Hi-Fi Headphones`) across both Active and Disabled states, using
 /// immutable `VBAudioVACWDM` + `FormFactor == LineLevel(2)` hardware detection first.
 pub fn find_vb_cable_16ch_endpoint() -> Option<RenderEndpointSummary> {
     let endpoints = all_render_endpoints().ok()?;
@@ -448,7 +453,7 @@ pub fn ensure_inferior_cable_input_hidden() -> Vec<String> {
 
 /// Prepares the `CABLE In 16ch` virtual playback endpoint for active streaming:
 /// ensures `CABLE Input` stays hidden, dynamically renames the endpoint to
-/// `<Headphone> (Bluetooth Hi-Fi)` (when `headphone_name` is provided), unhides
+/// `<Headphone> (BlueCaster Hi-Fi)` (when `headphone_name` is provided), unhides
 /// it, locks its mix/device format to **2-channel stereo, 24-bit, 48000 Hz**
 /// (no upsampling), enables **WASAPI Exclusive Mode + Priority**, disables
 /// Windows system audio enhancements / APOs (`Disable_SysFx = 1`), and prepares
@@ -553,7 +558,7 @@ pub fn activate_vb_cable_16ch(id: &str, headphone_name: Option<&str>) -> Result<
     Ok(())
 }
 
-/// Pre-stages `CABLE In 16ch` (renamed to `<headphone_name> (Bluetooth Hi-Fi)`,
+/// Pre-stages `CABLE In 16ch` (renamed to `<headphone_name> (BlueCaster Hi-Fi)`,
 /// unhidden, and Hi-Fi policy verified) in parallel while BTstack initializes
 /// HCI and pages the headphone. Never alters Windows' default playback device —
 /// if the Bluetooth connect fails or aborts, `deactivate_vb_cable_16ch_for_idle`
@@ -603,7 +608,7 @@ pub fn restore_endpoint_sessions_volume(device_id: &str, saved: &[(u32, f32)], a
 }
 
 /// Restores Windows' real default playback device (e.g. `Speakers (Realtek(R) Audio)`),
-/// resets the virtual endpoint's display name to `Bluetooth Hi-Fi Headphones`, and
+/// resets the virtual endpoint's display name to `BlueCaster Hi-Fi Headphones`, and
 /// hides both `CABLE In 16ch` and `CABLE Input` via `IPolicyConfig::SetEndpointVisibility(..., FALSE)`
 /// so zero virtual cable devices clutter Windows' "Select playback device" popup while idle.
 pub fn deactivate_vb_cable_16ch_for_idle(preferred_restore_id: Option<&str>) {
@@ -784,16 +789,17 @@ const DISPLAY_FORM_FACTOR: u32 = 9;
 /// v1 AudioDeviceEnumerator::is_virtual_device: name patterns first, then
 /// the endpoint's form factor and container ID
 pub(crate) fn is_virtual_device(name: &str, hints: &EndpointHints) -> bool {
-    const PATTERNS: [&str; 9] = [
-        "cable",           // VB-Cable
-        "bluetooth hi-fi", // Dynamically renamed Bluetooth Hi-Fi virtual playback endpoint
-        "voicemeeter",     // VoiceMeeter
-        "virtual audio",   // generic
-        "sar",             // Synchronous Audio Router
-        "blackhole",       // BlackHole
-        "stereo mix",      // Stereo Mix
-        "what u hear",     // Creative
-        "vbvmvaio",        // VoiceMeeter driver name
+    const PATTERNS: [&str; 10] = [
+        "cable",            // VB-Cable
+        "bluecaster hi-fi", // Dynamically renamed BlueCaster Hi-Fi virtual playback endpoint
+        "bluetooth hi-fi",  // Legacy virtual playback endpoint name
+        "voicemeeter",      // VoiceMeeter
+        "virtual audio",    // generic
+        "sar",              // Synchronous Audio Router
+        "blackhole",        // BlackHole
+        "stereo mix",       // Stereo Mix
+        "what u hear",      // Creative
+        "vbvmvaio",         // VoiceMeeter driver name
     ];
     let lower = name.to_lowercase();
     if PATTERNS.iter().any(|p| lower.contains(p)) {
@@ -1052,21 +1058,26 @@ mod tests {
 
         // Dynamically renamed virtual endpoints still match our clean 16ch endpoint (and are virtual)
         assert!(is_vb_cable_16ch(
-            "Technics EAH-AZ80 (Bluetooth Hi-Fi)",
+            "Technics EAH-AZ80 (BlueCaster Hi-Fi)",
             Some("Technics EAH-AZ80"),
-            Some("Bluetooth Hi-Fi")
+            Some("BlueCaster Hi-Fi")
         ));
         assert!(is_vb_cable_16ch(
-            "Bluetooth Hi-Fi Headphones (Bluetooth Hi-Fi)",
-            Some("Bluetooth Hi-Fi Headphones"),
+            "BlueCaster Hi-Fi Headphones (BlueCaster Hi-Fi)",
+            Some("BlueCaster Hi-Fi Headphones"),
+            Some("BlueCaster Hi-Fi")
+        ));
+        assert!(is_vb_cable_16ch(
+            "Technics EAH-AZ80 (Bluetooth Hi-Fi)",
+            Some("Technics EAH-AZ80"),
             Some("Bluetooth Hi-Fi")
         ));
         assert!(!is_inferior_vb_cable_input(
-            "Technics EAH-AZ80 (Bluetooth Hi-Fi)",
+            "Technics EAH-AZ80 (BlueCaster Hi-Fi)",
             Some("Technics EAH-AZ80"),
-            Some("Bluetooth Hi-Fi")
+            Some("BlueCaster Hi-Fi")
         ));
-        assert!(is_virtual_device("Technics EAH-AZ80 (Bluetooth Hi-Fi)", &EndpointHints::default()));
+        assert!(is_virtual_device("Technics EAH-AZ80 (BlueCaster Hi-Fi)", &EndpointHints::default()));
         assert!(matches!(
             set_endpoint_friendly_name("", "Technics EAH-AZ80", VIRTUAL_ADAPTER_BRAND),
             Err(CaptureError::DeviceNotFound(_))

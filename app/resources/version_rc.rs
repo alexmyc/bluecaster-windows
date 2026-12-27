@@ -31,7 +31,7 @@ BEGIN
             VALUE "InternalName", "{file}"
             VALUE "LegalCopyright", "Copyright (c) Seiya Funaoka. Apache-2.0 OR MIT."
             VALUE "OriginalFilename", "{file}"
-            VALUE "ProductName", "Bluetooth Hi-Fi"
+            VALUE "ProductName", "BlueCaster Hi-Fi"
             VALUE "ProductVersion", "{version}"
         END
     END

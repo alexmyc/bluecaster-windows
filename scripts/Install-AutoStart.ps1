@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Installs or uninstalls BlueCaster (Bluetooth Hi-Fi) v2.0.0 with true
+    Installs or uninstalls BlueCaster Hi-Fi v2.1.0 with true
     Medium-Integrity privilege separation:
       - ACL-hardened %ProgramFiles%\BlueCaster\ binaries
       - AtStartup SYSTEM Boot Recovery task
@@ -19,7 +19,7 @@
          adapter_pin.json (copied if present), broker_allowed_sid.txt
          (installing user's SID), boot-recovery.log, and driver-broker.log with
          icacls inheritance stripped (write: SYSTEM + Administrators; Users: R).
-      3. Registers and verifies "Bluetooth Hi-Fi Boot Recovery" (AtStartup,
+      3. Registers and verifies "BlueCaster Hi-Fi Boot Recovery" (AtStartup,
          NT AUTHORITY\SYSTEM, RunLevel Highest) before user logon so any crash,
          force-kill, or power loss restores native BTHUSB automatically.
       4. Registers and starts the minimal "BlueCasterDriverBroker" SCM service
@@ -32,7 +32,7 @@
          zero audio codecs, zero BTstack code, and zero network stack.
       5. Only after Boot Recovery and Driver Broker verification succeed,
          removes legacy HKCU Run startup entries (logging each removed entry)
-         and registers interactive "Bluetooth Hi-Fi Auto-Start" (AtLogOn,
+         and registers interactive "BlueCaster Hi-Fi Auto-Start" (AtLogOn,
          RunLevel Limited / Medium Integrity) executing
          %ProgramFiles%\BlueCaster\bluecaster-core.exe with explicit
          --workspace "<workspace>" so local config\ and data\ resolve cleanly.
@@ -60,8 +60,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$TaskName           = "Bluetooth Hi-Fi Auto-Start"
-$BootRecoveryTask   = "Bluetooth Hi-Fi Boot Recovery"
+$TaskName           = "BlueCaster Hi-Fi Auto-Start"
+$BootRecoveryTask   = "BlueCaster Hi-Fi Boot Recovery"
+$LegacyTaskNames    = @("Bluetooth Hi-Fi Auto-Start", "Bluetooth Hi-Fi Boot Recovery")
 $BrokerServiceName  = "BlueCasterDriverBroker"
 $BrokerDisplayName  = "BlueCaster Privileged Driver Broker"
 $BrokerDescription  = "Minimal LocalSystem PnP & virtual-audio broker allowing Medium-Integrity BlueCaster to switch/restore verified USB Bluetooth drivers, guard BTHENUM audio profiles, and manage the VB-CABLE virtual endpoint via a strict 5-verb allowlist."
@@ -355,7 +356,7 @@ if ($Uninstall) {
         Write-Host "[INFO] SCM service '$BrokerServiceName' is not installed." -ForegroundColor DarkGray
     }
 
-    foreach ($name in @($TaskName, $BootRecoveryTask)) {
+    foreach ($name in @($TaskName, $BootRecoveryTask) + $LegacyTaskNames) {
         $existing = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
         if ($existing) {
             Unregister-ScheduledTask -TaskName $name -Confirm:$false
@@ -487,7 +488,7 @@ $bootSettings = New-ScheduledTaskSettingsSet `
 $bootSettings.DisallowStartIfOnBatteries = $false
 $bootSettings.StopIfGoingOnBatteries     = $false
 
-$bootDesc = "Checks BlueCaster (Bluetooth Hi-Fi) WAL driver journal at boot (SYSTEM) and restores native BTHUSB automatically if a prior crash or power cut left the adapter on WinUSB."
+$bootDesc = "Checks BlueCaster Hi-Fi WAL driver journal at boot (SYSTEM) and restores native BTHUSB automatically if a prior crash or power cut left the adapter on WinUSB."
 
 $null = Register-ScheduledTask `
     -TaskName $BootRecoveryTask `
@@ -538,6 +539,12 @@ Write-Host "[OK] Started minimal LocalSystem SCM service '$BrokerServiceName' (s
 
 # === PHASE 5 (ONLY AFTER RECOVERY + BROKER VERIFIED): Register Medium-Integrity Auto-Start ===
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+foreach ($legacyTask in $LegacyTaskNames) {
+    if (Get-ScheduledTask -TaskName $legacyTask -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $legacyTask -Confirm:$false
+        Write-Host "[INFO] Removed legacy Scheduled Task '$legacyTask' (replaced by '$TaskName' / '$BootRecoveryTask')." -ForegroundColor Cyan
+    }
+}
 foreach ($legacyName in @("BlueCaster", "A2DPWB")) {
     $legacyVal = Get-ItemProperty -Path $runKey -Name $legacyName -ErrorAction SilentlyContinue
     if ($legacyVal) {
@@ -572,7 +579,7 @@ $settings.DisallowStartIfOnBatteries = $false
 $settings.StopIfGoingOnBatteries     = $false
 $settings.ExecutionTimeLimit         = "PT0S"
 
-$description = "Starts BlueCaster (Bluetooth Hi-Fi) silently at Medium Integrity (Standard User) from ACL-protected %ProgramFiles%\BlueCaster\ in the Windows System Tray at logon, delegating PnP driver switching to BlueCasterDriverBroker."
+$description = "Starts BlueCaster Hi-Fi silently at Medium Integrity (Standard User) from ACL-protected %ProgramFiles%\BlueCaster\ in the Windows System Tray at logon, delegating PnP driver switching to BlueCasterDriverBroker."
 
 $null = Register-ScheduledTask `
     -TaskName $TaskName `
@@ -588,7 +595,7 @@ Show-TaskStatus
 if ($StartNow) {
     $running = Get-Process -Name "bluecaster-core" -ErrorAction SilentlyContinue
     if ($running) {
-        Write-Host "[INFO] Bluetooth Hi-Fi is already running (PID $($running.Id -join ', ')); skipping immediate task launch." -ForegroundColor Yellow
+        Write-Host "[INFO] BlueCaster Hi-Fi is already running (PID $($running.Id -join ', ')); skipping immediate task launch." -ForegroundColor Yellow
     } else {
         Start-ScheduledTask -TaskName $TaskName
         Write-Host "[OK] Started '$TaskName' at Medium Integrity from '$ProtectedCoreExe' — check the bottom-right Windows System Tray." -ForegroundColor Cyan

@@ -272,7 +272,7 @@ impl SessionShutdownNotifier {
                     CreateWindowExW(
                         WS_EX_TOOLWINDOW,
                         SHUTDOWN_CLASS,
-                        w!("Bluetooth Hi-Fi Session Watcher"),
+                        w!("BlueCaster Hi-Fi Session Watcher"),
                         WS_OVERLAPPED,
                         0,
                         0,

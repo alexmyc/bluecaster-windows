@@ -1,6 +1,6 @@
 //! Per-device Windows native Bluetooth audio/control profile guard (`BTHENUM`).
 //!
-//! When `Bluetooth Hi-Fi` restores the host Bluetooth adapter back to native
+//! When `BlueCaster Hi-Fi` restores the host Bluetooth adapter back to native
 //! Windows Bluetooth (`BTHUSB`) after an explicit user `Disconnect` (`ManualRestore`),
 //! Windows PnP restarts the disconnected device's `BTHENUM` profile drivers
 //! (`BthA2dp` `0x110B`, `Microsoft_Bluetooth_AvrcpTransport` `0x110C`/`0x110E`,

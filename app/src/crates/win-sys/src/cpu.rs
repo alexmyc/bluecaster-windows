@@ -36,7 +36,7 @@ impl CpuSupport {
 
     pub fn error_message(&self) -> String {
         format!(
-            "Bluetooth Hi-Fi requires an x86-64-v3 compatible CPU (Intel 4th Gen Core / Haswell or newer, or AMD Ryzen / Zen 1 or newer).\n\nMissing CPU instruction sets: {}.\n\nTo run on older CPUs, build from source without AVX2.",
+            "BlueCaster Hi-Fi requires an x86-64-v3 compatible CPU (Intel 4th Gen Core / Haswell or newer, or AMD Ryzen / Zen 1 or newer).\n\nMissing CPU instruction sets: {}.\n\nTo run on older CPUs, build from source without AVX2.",
             self.missing_features().join(", ")
         )
     }
@@ -71,7 +71,7 @@ pub fn check_x86_64_v3_or_report(gui_dialog: bool) -> Result<(), String> {
     let msg = support.error_message();
     eprintln!("ERROR: {msg}");
     if gui_dialog {
-        let title: Vec<u16> = "Bluetooth Hi-Fi — Unsupported CPU\0".encode_utf16().collect();
+        let title: Vec<u16> = "BlueCaster Hi-Fi — Unsupported CPU\0".encode_utf16().collect();
         let body: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: both pointers are valid NUL-terminated UTF-16 strings alive for the call.
         let _ = unsafe { MessageBoxW(None, PCWSTR(body.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONERROR) };

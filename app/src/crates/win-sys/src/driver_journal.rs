@@ -137,7 +137,8 @@ pub fn validate_usb_bluetooth_instance_id(instance_id: &str) -> Result<(), Strin
 /// Checks read-only whether the ACL-hardened boot-time `SYSTEM` recovery helper
 /// (`%ProgramFiles%\BlueCaster\bluecaster-driver.exe`), protected data folder
 /// (`%ProgramData%\BlueCaster\`), and (when elevated) Task Scheduler entry
-/// (`Bluetooth Hi-Fi Boot Recovery`) are installed and free of reparse points.
+/// (`BlueCaster Hi-Fi Boot Recovery` or legacy `Bluetooth Hi-Fi Boot Recovery`)
+/// are installed and free of reparse points.
 pub fn boot_recovery_installed() -> bool {
     let bin_ok = system_binary_path().is_some_and(|p| p.is_file() && !crate::fs::is_reparse_point(&p).unwrap_or(true));
     if !bin_ok {
@@ -148,9 +149,10 @@ pub fn boot_recovery_installed() -> bool {
         return false;
     }
     if crate::elevation::is_elevated() {
-        return windows_known_dir()
-            .map(|w| w.join("System32").join("Tasks").join("Bluetooth Hi-Fi Boot Recovery"))
-            .is_some_and(|t| t.is_file());
+        return windows_known_dir().map(|w| w.join("System32").join("Tasks")).is_some_and(|tasks| {
+            tasks.join("BlueCaster Hi-Fi Boot Recovery").is_file()
+                || tasks.join("Bluetooth Hi-Fi Boot Recovery").is_file()
+        });
     }
     true
 }

@@ -1,8 +1,8 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Launches Bluetooth Hi-Fi in silent Windows System Tray mode (Standby / Native Windows BT).
-    Hover over the bottom-right Bluetooth Hi-Fi tray icon for live status, Left-click for the
+    Launches BlueCaster Hi-Fi in silent Windows System Tray mode (Standby / Native Windows BT).
+    Hover over the bottom-right BlueCaster Hi-Fi tray icon for live status, Left-click for the
     interactive Codec / Device flyout, or Right-click for the quick menu.
 #>
 [CmdletBinding()]
@@ -35,5 +35,5 @@ if ($ForceUnsupported) {
 }
 
 $p = Start-Process -FilePath $CoreExe -ArgumentList $argsList -PassThru
-Write-Host "[OK] Bluetooth Hi-Fi System Tray started (PID $($p.Id)) — check the bottom-right Windows taskbar notification area." -ForegroundColor Green
+Write-Host "[OK] BlueCaster Hi-Fi System Tray started (PID $($p.Id)) — check the bottom-right Windows taskbar notification area." -ForegroundColor Green
 Write-Host "     Hover = live status tooltip | Left-click = Codec & Device flyout | Right-click = menu." -ForegroundColor Cyan

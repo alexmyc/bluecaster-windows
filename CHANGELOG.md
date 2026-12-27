@@ -1,8 +1,20 @@
 # Changelog
 
-All notable changes to **BlueCaster for Windows (Bluetooth Hi-Fi)** (`alexmyc/bluecaster-windows`) are documented in this file.
+All notable changes to **BlueCaster for Windows (BlueCaster Hi-Fi)** (`alexmyc/bluecaster-windows`) are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [2.1.0] - 2026-12-27
+
+Source-only public distribution, trademark/licensing compliance cleanup, procedural geometric iconography, and documentation polish.
+
+### Changed
+- **Source-Only Public Releases (`.github/workflows/release.yml`):** Updated the GitHub release workflow to continue compiling and validating release PE hardening flags (`GUARD_CF`, `DYNAMIC_BASE`, `NX_COMPAT`), while publishing strictly source-only archives (`bluecaster-<tag>-source.zip` verified free of `.exe`/`.dll`/`.pdb`/`.lib`), CycloneDX `sbom.json`, and `SHA256SUMS.txt`. Users build locally from source with MSVC and Rust.
+- **Public Branding & Geometric Iconography (`scripts/Generate-AppIcons.py`, `app\resources\app.ico`, `core`, `win-sys`, `audio-capture`):** Renamed user-facing UI, PE `VERSIONINFO`, tray menus/flyout, virtual playback endpoint labels (`<Headphone> (BlueCaster Hi-Fi)`), and boot recovery task names to **`BlueCaster Hi-Fi`** while retaining backward-compatible recognition for legacy `Bluetooth Hi-Fi` endpoints and recovery tasks. Replaced the previous application icon with a procedurally generated geometric acoustic-wave icon containing zero text or third-party emblem likenesses.
+- **Licensing, Firmware & Trademark Disclosures (`app\lang\*.json`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `README.md`):** Updated `"help.third_party"` across all twelve locale files to accurately list `BTstack` (non-commercial use only), `libldac` (`Apache-2.0`), Fraunhofer `FDK AAC` (no patent license), Bluedroid `SBC` (`Apache-2.0`), and `liblc3` (`Apache-2.0`); added explicit firmware loader and third-party trademark disclosures.
+- **Documentation Scope (`README.md`):** Reworked the project overview and added an explicit `Verification Scope & Limitations` table distinguishing physical hardware testing on Windows 10 + Intel AX200 from CI, mock-HCI, and libFuzzer verification.
 
 ---
 
@@ -92,7 +104,7 @@ Major low-level systems engineering & privilege-separation release — introduci
 
 ### True Medium-Integrity Privilege Separation (`BlueCasterDriverBroker`)
 - **Minimal `LocalSystem` SCM Driver Broker (`win_sys::driver_broker`, `bluecaster-driver.exe broker-service`):** Isolates SetupAPI `DiInstallDevice`, `BTHPORT\Parameters\Keys` reads, MAC-scoped `BTHENUM` audio-profile guarding, and hardware-verified `VBAudioVACWDM` virtual endpoint lifecycle actions inside a minimal SCM service containing zero audio codecs, zero BTstack code, and zero network stack. Exposes a strict 6-verb `#[serde(deny_unknown_fields)]` RPC allowlist (`AssignWinUsb`, `RestoreNative`, `RecoverDirtyJournal`, `ExportKeysToCallerPipe`, `GuardBtAudioProfiles`, `ManageVirtualAudioEndpoint`) over an SDDL-protected local-only named pipe (`\\.\pipe\BlueCaster-DriverBroker-v1`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`) with bidirectional authentication (`GetNamedPipeClientProcessId` + token integrity/session verification on server; `GetSecurityInfo` `SYSTEM`/`Administrators` pipe-owner check on client; danger-flag clamping for Medium-Integrity callers).
-- **Unprivileged Medium-Integrity `bluecaster-core.exe` (`core::driver`, `Install-AutoStart.ps1`):** `Install-AutoStart.ps1` now installs and starts `BlueCasterDriverBroker` and registers `Bluetooth Hi-Fi Auto-Start` at **`RunLevel Limited` (Medium Integrity / Standard User)**, routing all 6 privileged verbs cleanly over the broker pipe (including MAC-scoped `BTHENUM` post-disconnect profile quarantine and hardware-verified `VBAudioVACWDM` virtual endpoint lifecycle actions) with automatic UAC fallback for local dev runs.
+- **Unprivileged Medium-Integrity `bluecaster-core.exe` (`core::driver`, `Install-AutoStart.ps1`):** `Install-AutoStart.ps1` now installs and starts `BlueCasterDriverBroker` and registers `BlueCaster Hi-Fi Auto-Start` at **`RunLevel Limited` (Medium Integrity / Standard User)**, routing all 6 privileged verbs cleanly over the broker pipe (including MAC-scoped `BTHENUM` post-disconnect profile quarantine and hardware-verified `VBAudioVACWDM` virtual endpoint lifecycle actions) with automatic UAC fallback for local dev runs.
 - **Codec Fallback & UX Anti-Regression Polish (`core::ldac_auto`, `core::stream`, `core::resident`):** Preserved `SBC-XQ` bitpool `38` (`492 kbps` / `93.75 pkt/s` / adaptive floor `33`) under smart `LDAC -> AAC -> SBC-XQ` fallback for SBC-only speakers, preserved per-device `AAC VBR 5` when global audio switches to `LDAC 990`, and removed an unreachable tooltip branch.
 
 ### Pipeline Integration Test (Mock-HCI) Verification & Benchmarks
@@ -103,7 +115,7 @@ Major low-level systems engineering & privilege-separation release — introduci
 
 ## [1.0.0] - 2026-12-20
 
-First production release of **BlueCaster for Windows (Bluetooth Hi-Fi)** — a hardened, user-mode Windows Bluetooth Classic A2DP audio stack in Rust and C/C++ FFI running over Microsoft's inbox signed `winusb.inf` driver without disabling Secure Boot or requiring an external USB dongle.
+First production release of **BlueCaster for Windows (BlueCaster Hi-Fi)** — a hardened, user-mode Windows Bluetooth Classic A2DP audio stack in Rust and C/C++ FFI running over Microsoft's inbox signed `winusb.inf` driver without disabling Secure Boot or requiring an external USB dongle.
 
 ### Architecture & Audio Engine
 - **3-Codec Lean A2DP Stack (`LDAC 990` | `AAC VBR 5` | `SBC-XQ`):**

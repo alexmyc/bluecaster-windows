@@ -1,7 +1,7 @@
-Bluetooth Hi-Fi (Windows User-Mode LDAC / AAC / SBC-XQ Fork)
+BlueCaster Hi-Fi (Windows User-Mode LDAC / AAC / SBC-XQ Fork)
 Derived from BlueCaster
 Copyright (c) 2026 Seiya Funaoka (upstream BlueCaster)
-Copyright (c) 2026 Bluetooth Hi-Fi Contributors (fork modifications)
+Copyright (c) 2026 BlueCaster Hi-Fi Contributors (fork modifications)
 
 The original Rust source code in this repository is dual-licensed under either of:
 

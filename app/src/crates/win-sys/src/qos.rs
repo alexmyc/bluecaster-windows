@@ -77,7 +77,7 @@ pub fn power_throttling() -> windows::core::Result<(u32, u32)> {
 }
 
 /// RAII Windows power request held while actively streaming high-bitrate
-/// Bluetooth Hi-Fi audio (`PowerRequestExecutionRequired`, falling back to
+/// BlueCaster Hi-Fi audio (`PowerRequestExecutionRequired`, falling back to
 /// `PowerRequestSystemRequired`), preventing background USB/CPU idle
 /// throttling during unattended listening and releasing automatically on drop.
 pub struct StreamingPowerGuard {
@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn streaming_power_guard_acquires_and_releases_cleanly() {
-        let guard = StreamingPowerGuard::acquire("Bluetooth Hi-Fi unit test");
+        let guard = StreamingPowerGuard::acquire("BlueCaster Hi-Fi unit test");
         assert!(guard.is_some(), "Windows 10 should grant PowerRequestExecutionRequired/SystemRequired");
         drop(guard);
     }

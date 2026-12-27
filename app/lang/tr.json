@@ -1573,7 +1573,7 @@
   "error.driver_rollback_failed": "Sürücü değiştirilemedi ve bağdaştırıcı orijinal sürücüsüne geri döndürülemedi. Bağdaştırıcıyı çıkarıp yeniden takın. Hâlâ çalışmıyorsa Windows'u yeniden başlatın.",
   "ui.v1_running.title": "Başka bir BlueCaster çalışıyor",
   "ui.v1_running.text": "İki kopya Bluetooth bağdaştırıcısını paylaşamaz. Diğer kopyayı bildirim alanı simgesinden kapatın.",
-  "help.third_party": "Ayrıca libldac (Apache-2.0), libopenaptx (LGPL-2.1+, © 2017 Aurelien Jacobs, © 2018-2020 Pali Rohár), Fraunhofer FDK AAC, Bluedroid SBC (Apache-2.0), LHDC V5 kodlayıcı (Apache-2.0, AOSP'den türetilmiştir; FFT, KISS FFT'den alınmıştır, BSD-3-Clause), libopus (BSD-3-Clause), liblc3 (Apache-2.0), GPUI ve diğer Rust kitaplıklarını içerir. Lisans metinleri programın yanındaki \"licenses\" klasöründedir.",
+  "help.third_party": "Includes BTstack (non-commercial use only), libldac (Apache-2.0), Fraunhofer FDK AAC (no patent license), Bluedroid SBC (Apache-2.0), liblc3 (Apache-2.0), and open-source Rust libraries. See NOTICE and THIRD_PARTY_NOTICES.md in the repository for full license terms.",
   "ui.settings.core_version": "çekirdek %s",
   "dbgc.col_step": "Adım",
   "dbgc.col_status": "Durum",

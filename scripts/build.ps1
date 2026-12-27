@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Builds and tests the BlueCaster (Bluetooth Hi-Fi) workspace cleanly using portable relative paths.
+    Builds and tests the BlueCaster Hi-Fi workspace cleanly using portable relative paths.
 .DESCRIPTION
     Derives workspace root from $PSScriptRoot, uses the standard rustc/cargo toolchain
     from PATH (respecting rust-toolchain.toml), defaults to portable x86-64-v3 + Control Flow Guard

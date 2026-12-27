@@ -544,7 +544,7 @@ pub struct AssignOptions {
     pub policy: TakeoverPolicy,
     pub journal_path: Option<PathBuf>,
     pub pin: Option<AdapterPin>,
-    /// Explicitly bypass the mandatory `Bluetooth Hi-Fi Boot Recovery` preflight check
+    /// Explicitly bypass the mandatory `BlueCaster Hi-Fi Boot Recovery` preflight check
     /// (`--skip-recovery-check`). Defaults to `false` (mandatory enforcement).
     pub skip_recovery_check: bool,
     /// When `true` (set by `LocalSystem` broker paths), NEVER fall back to ambient
@@ -656,7 +656,7 @@ pub fn assign_winusb_with_options(instance_id: &str, opts: &AssignOptions) -> Re
             );
         } else {
             return Err(DriverError::BootRecoveryNotInstalled(
-                "ACL-hardened SYSTEM Boot Recovery ('Bluetooth Hi-Fi Boot Recovery' + %ProgramFiles%\\BlueCaster\\bluecaster-driver.exe + %ProgramData%\\BlueCaster\\) is not installed; run scripts\\Install-AutoStart.ps1 as Administrator first (or pass --skip-recovery-check to bypass)".into(),
+                "ACL-hardened SYSTEM Boot Recovery ('BlueCaster Hi-Fi Boot Recovery' + %ProgramFiles%\\BlueCaster\\bluecaster-driver.exe + %ProgramData%\\BlueCaster\\) is not installed; run scripts\\Install-AutoStart.ps1 as Administrator first (or pass --skip-recovery-check to bypass)".into(),
             ));
         }
     }
