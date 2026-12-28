@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.1.1] - 2026-12-28
+
+Security, locale portability, memory-hygiene, and reproducible offline source-archive polish closing remaining Medium and Low audit findings.
+
+### Security & Hardening
+- **`%ProgramData%\BlueCaster` Trusted Owner SID & Locale-Independent ACLs (`scripts/Install-AutoStart.ps1`, `win-sys::fs`, `win-sys::driver_broker`, `win-sys::driver_journal`, `win-sys::controller_policy`, `win-sys::driver`, `bluecaster-driver.exe`):**
+  - Enforced pre-creation `Assert-TrustedOwnerTree` (`S-1-5-18` / `S-1-5-32-544`, non-reparse queue) before applying ACLs and inside `Test-AclLocked`, and replaced English account names in `icacls` and ACL verification with locale-independent SIDs (`*S-1-5-18`, `*S-1-5-32-544`, `*S-1-5-32-545`).
+  - Added Win32 owner-SID verification (`verify_trusted_owner_no_reparse` / `read_to_string_trusted_owner_no_reparse` via `GetSecurityInfo` + `FILE_FLAG_OPEN_REPARSE_POINT`) enforced across `BlueCasterDriverBroker` and `trusted_pin_only` paths when reading `broker_allowed_sid.txt`, `driver_takeover_journal.json`, and `adapter_pin.json` (plus unit tests `verify_trusted_owner_no_reparse_rejects_untrusted_owner` and `load_allowed_user_sid_trusted_rejects_untrusted_owner`).
+- **Memory Hygiene & Fail-Closed DPAPI Migration (`core::driver`, `win-sys::dpapi`):**
+  - Wrapped intermediate pairing-key hex strings and reversed LE key buffers inside `snapshot_dpapi_keys_with_peers` with `zeroize::Zeroizing` so temporary heap material is scrubbed immediately after SHA-256 fingerprinting.
+  - Changed `dpapi::read_secret` so legacy plaintext files fail closed (zeroizing read bytes and returning an explicit error) whenever DPAPI migration fails, covered by `plain_migration_fails_closed_when_rewrite_is_blocked`.
+
+### Release Packaging & Documentation
+- **Complete Submodule Source Bundle & Commit-Pinned SBOM (`.github/workflows/release.yml`):** Release source archives (`bluecaster-<tag>-source.zip`) now bundle `extern/btstack` (excluding unused embedded MCU `port/` assets), `extern/libldac`, and `extern/fdk-aac` at their exact committed SHAs for offline builds, assert zero `.exe`/`.dll`/`.pdb`/`.lib`/`.sys`/`.inf`/`.bin` or `.git` entries, verify offline build sentinels, and emit commit-pinned submodule SHAs plus nested C components (`micro-ecc`, `tinydir`, `rijndael`, `lc3-google`, `bluedroid-sbc`) in `sbom.json`.
+- **Icon & Terminology Cleanup (`app/resources/`, `README.md`, `docs/`):** Removed legacy `app/resources/make_icon.py` and `app/resources/icon-source.png` and clarified `"EDR packet-size boundary alignment"` wording.
+
+---
+
 ## [2.1.0] - 2026-12-27
 
 Source-only public distribution, trademark/licensing compliance cleanup, procedural geometric iconography, and documentation polish.

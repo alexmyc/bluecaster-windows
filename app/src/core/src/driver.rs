@@ -15,6 +15,7 @@ use serde_json::Value;
 use session_host::elevation::ElevatedError;
 use sha2::{Digest, Sha256};
 use win_sys::bt_radios::WindowsRadio;
+use zeroize::Zeroizing;
 
 use crate::state::CoreState;
 
@@ -671,8 +672,9 @@ fn snapshot_dpapi_keys_with_peers(config: &Path, radio: &str) -> (PairingKeySnap
         .map(|e| {
             let peer_upper = bt_host::addr_str(&e.addr).to_ascii_uppercase();
             let peer_fp = peer_fingerprint(&radio_upper, &peer_upper);
-            let key_hex = hex(&e.key);
-            let key_fp = sha256_hex(&["BlueCaster-LinkKey-v1", &radio_upper, &peer_upper, &key_hex]);
+            let raw_key = Zeroizing::new(e.key);
+            let key_hex = Zeroizing::new(hex(raw_key.as_ref()));
+            let key_fp = sha256_hex(&["BlueCaster-LinkKey-v1", &radio_upper, &peer_upper, key_hex.as_str()]);
             peer_macs.insert(peer_fp.clone(), peer_upper);
             (peer_fp, key_fp)
         })
@@ -682,10 +684,10 @@ fn snapshot_dpapi_keys_with_peers(config: &Path, radio: &str) -> (PairingKeySnap
         .unwrap_or_default()
         .into_iter()
         .map(|b| {
-            let wire = |key: [u8; 16]| {
-                let mut rev = key;
+            let wire = |key: [u8; 16]| -> Zeroizing<String> {
+                let mut rev = Zeroizing::new(key);
                 rev.reverse();
-                hex(&rev)
+                Zeroizing::new(hex(rev.as_ref()))
             };
             let peer_upper = bt_host::addr_str(&b.addr).to_ascii_uppercase();
             let peer_fp = peer_fingerprint(&radio_upper, &peer_upper);
@@ -693,17 +695,17 @@ fn snapshot_dpapi_keys_with_peers(config: &Path, radio: &str) -> (PairingKeySnap
             let ltk = wire(b.ltk);
             let ediv = b.ediv.to_string();
             let erand = format!("{:016x}", u64::from_be_bytes(b.rand));
-            let irk = if b.irk != [0; 16] { wire(b.irk) } else { String::new() };
+            let irk = if b.irk != [0; 16] { wire(b.irk) } else { Zeroizing::new(String::new()) };
             let key_size = b.key_size.to_string();
             let bond_fp = sha256_hex(&[
                 "BlueCaster-LeBond-v1",
                 &radio_upper,
                 &peer_upper,
                 &addr_type,
-                &ltk,
+                ltk.as_str(),
                 &ediv,
                 &erand,
-                &irk,
+                irk.as_str(),
                 &key_size,
             ]);
             peer_macs.entry(peer_fp.clone()).or_insert(peer_upper);

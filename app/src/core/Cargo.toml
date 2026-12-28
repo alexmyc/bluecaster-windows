@@ -35,6 +35,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zeroize.workspace = true
 ctrlc = "3"
 # logging.rs: daily log files, local timestamps
 tracing-appender = "0.2"

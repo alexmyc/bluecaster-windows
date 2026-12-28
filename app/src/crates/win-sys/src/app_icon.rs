@@ -2,7 +2,7 @@
 //! as tray-icon's default and a toolkit's window icon do, Windows takes the
 //! large one and shrinks it: the fine lines blur into a blue square. Loaded
 //! at the size it is drawn at, the .ico's own image for that size is used
-//! (app/resources/make_icon.py: redrawn at 16 and 20 px).
+//! (scripts/Generate-AppIcons.py: clean geometric multi-res icon at 16–256 px).
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;

@@ -457,10 +457,23 @@ impl AdapterPin {
 
     /// Loads an [`AdapterPin`] strictly rejecting NTFS reparse points/junctions
     /// and propagating corruption or I/O errors (`Ok(None)` ONLY on `NotFound`
-    /// or empty identifier fields). Used by the `LocalSystem` broker on
-    /// server-derived `%ProgramData%\BlueCaster\adapter_pin.json`.
+    /// or empty identifier fields).
     pub fn load_no_reparse(path: &Path) -> std::io::Result<Option<Self>> {
-        let text = match crate::fs::read_to_string_no_reparse(path) {
+        Self::load_no_reparse_with(path, crate::fs::read_to_string_no_reparse)
+    }
+
+    /// Reads `%ProgramData%\BlueCaster\adapter_pin.json` inside `LocalSystem`
+    /// broker paths: rejects reparse points AND enforces trusted owner SID
+    /// (`S-1-5-18` or `S-1-5-32-544`) on both directory and file.
+    pub fn load_trusted_no_reparse(path: &Path) -> std::io::Result<Option<Self>> {
+        Self::load_no_reparse_with(path, crate::fs::read_to_string_trusted_owner_no_reparse)
+    }
+
+    fn load_no_reparse_with(
+        path: &Path,
+        reader: fn(&Path) -> std::io::Result<String>,
+    ) -> std::io::Result<Option<Self>> {
+        let text = match reader(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),

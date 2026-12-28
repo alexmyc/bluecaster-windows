@@ -219,7 +219,18 @@ impl DriverJournal {
     /// propagated strictly as `Err(...)` so callers never silently clobber a
     /// damaged journal.
     pub fn load(path: &Path) -> io::Result<Option<Self>> {
-        let text = match crate::fs::read_to_string_no_reparse(path) {
+        Self::load_with(path, crate::fs::read_to_string_no_reparse)
+    }
+
+    /// Reads a journal from `path` while enforcing that both `%ProgramData%\BlueCaster`
+    /// and the journal file itself are non-reparse AND owned strictly by
+    /// `SYSTEM` (`S-1-5-18`) or `Administrators` (`S-1-5-32-544`).
+    pub fn load_trusted(path: &Path) -> io::Result<Option<Self>> {
+        Self::load_with(path, crate::fs::read_to_string_trusted_owner_no_reparse)
+    }
+
+    fn load_with(path: &Path, reader: fn(&Path) -> io::Result<String>) -> io::Result<Option<Self>> {
+        let text = match reader(path) {
             Ok(t) => t,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {

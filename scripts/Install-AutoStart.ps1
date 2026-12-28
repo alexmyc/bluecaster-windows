@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Installs or uninstalls BlueCaster Hi-Fi v2.1.0 with true
+    Installs or uninstalls BlueCaster Hi-Fi v2.1.1 with true
     Medium-Integrity privilege separation:
       - ACL-hardened %ProgramFiles%\BlueCaster\ binaries
       - AtStartup SYSTEM Boot Recovery task
@@ -64,6 +64,9 @@ $TaskName           = "BlueCaster Hi-Fi Auto-Start"
 $BootRecoveryTask   = "BlueCaster Hi-Fi Boot Recovery"
 $LegacyTaskNames    = @("Bluetooth Hi-Fi Auto-Start", "Bluetooth Hi-Fi Boot Recovery")
 $BrokerServiceName  = "BlueCasterDriverBroker"
+$SidSystem          = "S-1-5-18"
+$SidAdministrators  = "S-1-5-32-544"
+$SidUsers           = "S-1-5-32-545"
 $BrokerDisplayName  = "BlueCaster Privileged Driver Broker"
 $BrokerDescription  = "Minimal LocalSystem PnP & virtual-audio broker allowing Medium-Integrity BlueCaster to switch/restore verified USB Bluetooth drivers, guard BTHENUM audio profiles, and manage the VB-CABLE virtual endpoint via a strict 5-verb allowlist."
 $Workspace          = Split-Path -Parent $PSScriptRoot
@@ -95,6 +98,30 @@ function Assert-NotReparsePoint {
         $item = Get-Item -LiteralPath $TargetPath -Force
         if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Refusing to configure reparse point / symlink path: $TargetPath"
+        }
+    }
+}
+
+function Assert-TrustedOwnerTree {
+    param([string]$TargetPath)
+    if (-not (Test-Path -LiteralPath $TargetPath)) {
+        return
+    }
+    $queue = New-Object 'System.Collections.Generic.Queue[string]'
+    $queue.Enqueue($TargetPath)
+    while ($queue.Count -gt 0) {
+        $cur = $queue.Dequeue()
+        Assert-NotReparsePoint -TargetPath $cur
+        $acl = Get-Acl -LiteralPath $cur -ErrorAction Stop
+        $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        if ($ownerSid -ne $SidSystem -and $ownerSid -ne $SidAdministrators) {
+            throw "Refusing untrusted owner SID '$ownerSid' on protected path '$cur' (expected $SidSystem or $SidAdministrators; possible directory squatting)."
+        }
+        $item = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
+        if ($item.PSIsContainer) {
+            foreach ($child in Get-ChildItem -LiteralPath $cur -Force -ErrorAction Stop) {
+                $queue.Enqueue($child.FullName)
+            }
         }
     }
 }
@@ -137,6 +164,10 @@ function Test-AclLocked {
         return @{ Ok = $false; Detail = "reparse point detected" }
     }
     $acl = Get-Acl -LiteralPath $TargetPath
+    $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($ownerSid -ne $SidSystem -and $ownerSid -ne $SidAdministrators) {
+        return @{ Ok = $false; Detail = "untrusted owner SID '$ownerSid' (expected $SidSystem or $SidAdministrators)" }
+    }
     if (-not $acl.AreAccessRulesProtected) {
         return @{ Ok = $false; Detail = "ACL inheritance is NOT disabled" }
     }
@@ -154,26 +185,31 @@ function Test-AclLocked {
     foreach ($rule in $acl.Access) {
         if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
         $id = $rule.IdentityReference.Value
-        $isTrusted = ($id -ieq "NT AUTHORITY\SYSTEM") -or ($id -ieq "BUILTIN\Administrators")
-        if ($id -ieq "NT AUTHORITY\SYSTEM" -and (($rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -eq [System.Security.AccessControl.FileSystemRights]::FullControl)) {
+        $sid = try {
+            $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        } catch {
+            $id
+        }
+        $isTrusted = ($sid -eq $SidSystem) -or ($sid -eq $SidAdministrators)
+        if ($sid -eq $SidSystem -and (($rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -eq [System.Security.AccessControl.FileSystemRights]::FullControl)) {
             $hasSystemFull = $true
         }
-        if ($id -ieq "BUILTIN\Administrators" -and (($rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -eq [System.Security.AccessControl.FileSystemRights]::FullControl)) {
+        if ($sid -eq $SidAdministrators -and (($rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -eq [System.Security.AccessControl.FileSystemRights]::FullControl)) {
             $hasAdminFull = $true
         }
         if (-not $isTrusted) {
             if (($rule.FileSystemRights -band $writeMask) -ne 0) {
-                return @{ Ok = $false; Detail = "untrusted principal '$id' has write/modify rights ($($rule.FileSystemRights))" }
+                return @{ Ok = $false; Detail = "untrusted principal '$id' ($sid) has write/modify rights ($($rule.FileSystemRights))" }
             }
             if ((-not $AllowUsersExecute) -and (($rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::ExecuteFile) -ne 0)) {
-                return @{ Ok = $false; Detail = "untrusted principal '$id' has unexpected execute rights on data dir" }
+                return @{ Ok = $false; Detail = "untrusted principal '$id' ($sid) has unexpected execute rights on data dir" }
             }
         }
     }
     if (-not ($hasSystemFull -and $hasAdminFull)) {
-        return @{ Ok = $false; Detail = "missing FullControl for SYSTEM or Administrators" }
+        return @{ Ok = $false; Detail = "missing FullControl for $SidSystem or $SidAdministrators" }
     }
-    return @{ Ok = $true; Detail = "inheritance disabled; write restricted to SYSTEM + Administrators" }
+    return @{ Ok = $true; Detail = "inheritance disabled; owner & write restricted to $SidSystem + $SidAdministrators" }
 }
 
 function Test-BootRecoveryIntegrity {
@@ -201,7 +237,7 @@ function Test-BootRecoveryIntegrity {
         $act = $bootTask.Actions | Select-Object -First 1
         $trg = $bootTask.Triggers | Select-Object -First 1
         $uid = $bootTask.Principal.UserId
-        if ($uid -notmatch '^(NT AUTHORITY\\)?SYSTEM$') {
+        if ($uid -notmatch '^(NT AUTHORITY\\)?SYSTEM$|^S-1-5-18$') {
             $issues.Add("Task principal expected SYSTEM, got '$uid'")
         }
         if ($trg.CimClass.CimClassName -ne "MSFT_TaskBootTrigger") {
@@ -411,16 +447,17 @@ if ($existingBroker -and $existingBroker.Status -ne [System.ServiceProcess.Servi
     $existingBroker.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, (New-TimeSpan -Seconds 15))
 }
 
+Assert-TrustedOwnerTree -TargetPath $ProtectedDir
 New-Item -ItemType Directory -Force -Path $ProtectedDir | Out-Null
 Copy-Item -LiteralPath $DriverExe -Destination $ProtectedDriverExe -Force
 Copy-Item -LiteralPath $CoreExe   -Destination $ProtectedCoreExe   -Force
 
-& icacls $ProtectedDir /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "BUILTIN\Users:(OI)(CI)RX" | Out-Null
+& icacls $ProtectedDir /inheritance:r /grant:r "*${SidSystem}:(OI)(CI)F" "*${SidAdministrators}:(OI)(CI)F" "*${SidUsers}:(OI)(CI)RX" | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to lock down ACLs on '$ProtectedDir' (icacls exit code $LASTEXITCODE)."
 }
 foreach ($bin in @($ProtectedDriverExe, $ProtectedCoreExe)) {
-    & icacls $bin /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:F" "BUILTIN\Administrators:F" "BUILTIN\Users:RX" | Out-Null
+    & icacls $bin /inheritance:r /grant:r "*${SidSystem}:F" "*${SidAdministrators}:F" "*${SidUsers}:RX" | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to lock down ACLs on '$bin' (icacls exit code $LASTEXITCODE)."
     }
@@ -428,13 +465,14 @@ foreach ($bin in @($ProtectedDriverExe, $ProtectedCoreExe)) {
 
 $driverHash = (Get-FileHash -LiteralPath $ProtectedDriverExe -Algorithm SHA256).Hash
 $coreHash   = (Get-FileHash -LiteralPath $ProtectedCoreExe   -Algorithm SHA256).Hash
-Write-Host "[OK] Installed protected binaries to '$ProtectedDir' (write: SYSTEM + Administrators only):" -ForegroundColor Green
+Write-Host "[OK] Installed protected binaries to '$ProtectedDir' (write: $SidSystem + $SidAdministrators only):" -ForegroundColor Green
 Write-Host ("  bluecaster-driver.exe SHA-256 : {0}" -f $driverHash) -ForegroundColor DarkGray
 Write-Host ("  bluecaster-core.exe   SHA-256 : {0}" -f $coreHash)   -ForegroundColor DarkGray
 
-# === PHASE 2 (ATOMIC ORDER): Create & ACL-lock %ProgramData%\BlueCaster\ ===
+# === PHASE 2 (ATOMIC ORDER): Verify owner & ACL-lock %ProgramData%\BlueCaster\ ===
+Assert-TrustedOwnerTree -TargetPath $RecoveryDataDir
 New-Item -ItemType Directory -Force -Path $RecoveryDataDir | Out-Null
-& icacls $RecoveryDataDir /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "BUILTIN\Users:(OI)(CI)R" | Out-Null
+& icacls $RecoveryDataDir /inheritance:r /grant:r "*${SidSystem}:(OI)(CI)F" "*${SidAdministrators}:(OI)(CI)F" "*${SidUsers}:(OI)(CI)R" | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to lock down ACLs on '$RecoveryDataDir' (icacls exit code $LASTEXITCODE)."
 }
@@ -447,7 +485,7 @@ if ($InstallingUserSid -notmatch '^S-1-[0-9-]+$') {
 }
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($AllowedSidPath, ($InstallingUserSid + "`n"), $utf8NoBom)
-& icacls $AllowedSidPath /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:F" "BUILTIN\Administrators:F" "BUILTIN\Users:R" | Out-Null
+& icacls $AllowedSidPath /inheritance:r /grant:r "*${SidSystem}:F" "*${SidAdministrators}:F" "*${SidUsers}:R" | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to lock down ACLs on '$AllowedSidPath' (icacls exit code $LASTEXITCODE)."
 }
@@ -458,7 +496,7 @@ Write-Host "[OK] Persisted ACL-locked broker caller SID ($InstallingUserSid) to 
 if (Test-Path -LiteralPath $WorkspacePinPath) {
     Assert-NotReparsePoint -TargetPath $WorkspacePinPath
     Copy-Item -LiteralPath $WorkspacePinPath -Destination $ProtectedPinPath -Force
-    & icacls $ProtectedPinPath /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:F" "BUILTIN\Administrators:F" "BUILTIN\Users:R" | Out-Null
+    & icacls $ProtectedPinPath /inheritance:r /grant:r "*${SidSystem}:F" "*${SidAdministrators}:F" "*${SidUsers}:R" | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to lock down ACLs on '$ProtectedPinPath' (icacls exit code $LASTEXITCODE)."
     }

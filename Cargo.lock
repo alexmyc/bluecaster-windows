@@ -201,6 +201,7 @@ dependencies = [
  "tray-icon",
  "ureq",
  "win-sys",
+ "zeroize",
 ]
 
 [[package]]

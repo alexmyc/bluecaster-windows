@@ -4,11 +4,12 @@
 //! ([`Scope`], [`use_service_scope`]).
 //!
 //! An encrypted file is [`MAGIC`] followed by the DPAPI blob. A file without
-//! it is an older plain-text one: [`read_secret`] returns its bytes and
-//! rewrites it encrypted. A file that cannot be decrypted (a profile copied
-//! to another user or PC, a reset password) is set aside as
-//! `<name>.undecryptable` and read as missing, so the keys are paired anew
-//! instead of the file being overwritten.
+//! it is an older plain-text one: [`read_secret`] migrates non-empty content
+//! to DPAPI first and fails closed if re-encryption fails so plaintext secrets
+//! are never returned or silently left behind on migration failure. A file that
+//! cannot be decrypted (a profile copied to another user or PC, a reset password)
+//! is set aside as `<name>.undecryptable` and read as missing, so the keys are
+//! paired anew instead of the file being overwritten.
 //!
 //! Logs name the file only (no folder: it holds the user name), never its
 //! content.
@@ -158,22 +159,36 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// The content of the secret file `path`. A plain-text file is returned as
-/// it is and rewritten encrypted. Errors: NotFound when there is no file
+/// The content of the secret file `path`. A legacy plain-text file is migrated
+/// to DPAPI encryption before returning (`read_secret` fails closed and zeroes
+/// plaintext bytes if migration fails). Errors: NotFound when there is no file
 /// (also after one that cannot be decrypted was set aside), other I/O errors
 /// as they come.
 pub fn read_secret(path: &Path) -> io::Result<Vec<u8>> {
-    let bytes = std::fs::read(path)?;
+    let mut bytes = std::fs::read(path)?;
     let Some(blob) = bytes.strip_prefix(MAGIC.as_slice()) else {
-        // Written by an older version: encrypt it now
+        // Written by an older version: migrate to DPAPI fail-closed before use.
         if bytes.is_empty() {
             return Ok(bytes);
         }
         match write_secret(path, &bytes) {
-            Ok(()) => tracing::info!("{}: encrypted (was plain text)", name(path)),
-            Err(e) => tracing::warn!("{}: still plain text, cannot encrypt it ({})", name(path), e.kind()),
+            Ok(()) => {
+                tracing::info!("{}: encrypted (was plain text)", name(path));
+                return Ok(bytes);
+            }
+            Err(e) => {
+                crate::secret_pipe::zeroize_bytes(&mut bytes);
+                tracing::error!(
+                    "{}: refusing plaintext secret after DPAPI migration failure ({})",
+                    name(path),
+                    e.kind()
+                );
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("refusing unencrypted legacy secret {}: DPAPI migration failed ({e})", name(path)),
+                ));
+            }
         }
-        return Ok(bytes);
     };
     match unprotect(blob) {
         Ok(data) => Ok(data),
@@ -285,6 +300,25 @@ mod tests {
         assert!(!file.exists());
         assert_eq!(std::fs::read(d.join("keys.txt.undecryptable")).unwrap(), foreign);
         assert_eq!(read_secret(&file).unwrap_err().kind(), io::ErrorKind::NotFound);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn plain_migration_fails_closed_when_rewrite_is_blocked() {
+        let d = dir("migrate-fail-closed");
+        let file = d.join("keys.txt");
+        std::fs::write(&file, "plain secret key\n").unwrap();
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms).unwrap();
+
+        let err = read_secret(&file).unwrap_err();
+        assert!(err.to_string().contains("DPAPI migration failed"), "unexpected fail-closed error message: {err}");
+
+        let mut reset_perms = std::fs::metadata(&file).unwrap().permissions();
+        reset_perms.set_readonly(false);
+        std::fs::set_permissions(&file, reset_perms).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 }

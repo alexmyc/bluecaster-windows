@@ -424,7 +424,19 @@ pub fn is_valid_windows_sid(s: &str) -> bool {
 /// Reads the ACL-locked installer user SID file without following symlinks or
 /// NTFS junctions. Returns `Ok(None)` strictly on `ErrorKind::NotFound`.
 pub fn load_allowed_user_sid(path: &Path) -> io::Result<Option<String>> {
-    let text = match crate::fs::read_to_string_no_reparse(path) {
+    load_allowed_user_sid_with(path, crate::fs::read_to_string_no_reparse)
+}
+
+/// Reads `%ProgramData%\BlueCaster\broker_allowed_sid.txt` inside production
+/// `LocalSystem` broker paths: rejects reparse points AND enforces that both
+/// `%ProgramData%\BlueCaster` and `broker_allowed_sid.txt` are owned strictly
+/// by `SYSTEM` (`S-1-5-18`) or `Administrators` (`S-1-5-32-544`).
+pub fn load_allowed_user_sid_trusted(path: &Path) -> io::Result<Option<String>> {
+    load_allowed_user_sid_with(path, crate::fs::read_to_string_trusted_owner_no_reparse)
+}
+
+fn load_allowed_user_sid_with(path: &Path, reader: fn(&Path) -> io::Result<String>) -> io::Result<Option<String>> {
+    let text = match reader(path) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -535,7 +547,7 @@ pub fn authorize_command_with_policy(
 pub fn authorize_command(caller: &ClientIdentity, req: &BrokerRequest) -> io::Result<()> {
     let active_console = active_console_session();
     let fallback_sid = crate::pipe::current_user_sid().ok();
-    let loaded_sid = system_allowed_sid_path().map(|p| load_allowed_user_sid(&p));
+    let loaded_sid = system_allowed_sid_path().map(|p| load_allowed_user_sid_trusted(&p));
     match loaded_sid {
         Some(Ok(Some(sid))) => {
             authorize_command_with_policy(caller, req, true, active_console, AllowedSidPolicy::PinnedSid(&sid))
@@ -810,7 +822,11 @@ impl BrokerServer {
         require_console_session: bool,
         allowed_sid_path: Option<PathBuf>,
     ) -> io::Result<Self> {
-        let dacl_sid = allowed_sid_path.as_deref().and_then(|p| load_allowed_user_sid(p).ok().flatten());
+        let dacl_sid = if require_console_session {
+            allowed_sid_path.as_deref().map(load_allowed_user_sid_trusted).transpose()?.flatten()
+        } else {
+            allowed_sid_path.as_deref().and_then(|p| load_allowed_user_sid(p).ok().flatten())
+        };
         let pipe = create_broker_pipe_instance(pipe_name, true, dacl_sid.as_deref())?;
         Ok(Self { pipe_name: pipe_name.to_string(), pipe, require_console_session, allowed_sid_path })
     }
@@ -861,53 +877,60 @@ impl BrokerServer {
                                 let console = active_console_session();
                                 let fallback_sid = crate::pipe::current_user_sid().ok();
                                 let auth_res = match self.allowed_sid_path.as_deref() {
-                                    Some(p) => match load_allowed_user_sid(p) {
-                                        Ok(Some(sid)) => authorize_command_with_policy(
-                                            &caller,
-                                            &req,
-                                            self.require_console_session,
-                                            console,
-                                            AllowedSidPolicy::PinnedSid(&sid),
-                                        ),
-                                        Ok(None) if cfg!(test) && !self.require_console_session => {
-                                            match fallback_sid.as_deref() {
-                                                Some(sid) => authorize_command_with_policy(
-                                                    &caller,
-                                                    &req,
-                                                    false,
-                                                    console,
-                                                    AllowedSidPolicy::ConsoleFallbackSid(sid),
-                                                ),
-                                                None => authorize_command_with_policy(
-                                                    &caller,
-                                                    &req,
-                                                    false,
-                                                    console,
-                                                    AllowedSidPolicy::MissingRequiredSid(
-                                                        "no fallback console SID available",
-                                                    ),
-                                                ),
-                                            }
-                                        }
-                                        Ok(None) => authorize_command_with_policy(
-                                            &caller,
-                                            &req,
-                                            self.require_console_session,
-                                            console,
-                                            AllowedSidPolicy::MissingRequiredSid(
-                                                "broker_allowed_sid.txt is missing; run Install-AutoStart.ps1 as Administrator",
+                                    Some(p) => {
+                                        let sid_res = if self.require_console_session {
+                                            load_allowed_user_sid_trusted(p)
+                                        } else {
+                                            load_allowed_user_sid(p)
+                                        };
+                                        match sid_res {
+                                            Ok(Some(sid)) => authorize_command_with_policy(
+                                                &caller,
+                                                &req,
+                                                self.require_console_session,
+                                                console,
+                                                AllowedSidPolicy::PinnedSid(&sid),
                                             ),
-                                        ),
-                                        Err(e) => authorize_command_with_policy(
-                                            &caller,
-                                            &req,
-                                            self.require_console_session,
-                                            console,
-                                            AllowedSidPolicy::MissingRequiredSid(&format!(
-                                                "cannot read broker_allowed_sid.txt: {e}"
-                                            )),
-                                        ),
-                                    },
+                                            Ok(None) if cfg!(test) && !self.require_console_session => {
+                                                match fallback_sid.as_deref() {
+                                                    Some(sid) => authorize_command_with_policy(
+                                                        &caller,
+                                                        &req,
+                                                        false,
+                                                        console,
+                                                        AllowedSidPolicy::ConsoleFallbackSid(sid),
+                                                    ),
+                                                    None => authorize_command_with_policy(
+                                                        &caller,
+                                                        &req,
+                                                        false,
+                                                        console,
+                                                        AllowedSidPolicy::MissingRequiredSid(
+                                                            "no fallback console SID available",
+                                                        ),
+                                                    ),
+                                                }
+                                            }
+                                            Ok(None) => authorize_command_with_policy(
+                                                &caller,
+                                                &req,
+                                                self.require_console_session,
+                                                console,
+                                                AllowedSidPolicy::MissingRequiredSid(
+                                                    "broker_allowed_sid.txt is missing; run Install-AutoStart.ps1 as Administrator",
+                                                ),
+                                            ),
+                                            Err(e) => authorize_command_with_policy(
+                                                &caller,
+                                                &req,
+                                                self.require_console_session,
+                                                console,
+                                                AllowedSidPolicy::MissingRequiredSid(&format!(
+                                                    "cannot read broker_allowed_sid.txt: {e}"
+                                                )),
+                                            ),
+                                        }
+                                    }
                                     None => match fallback_sid.as_deref() {
                                         Some(sid) => authorize_command_with_policy(
                                             &caller,
@@ -1659,5 +1682,33 @@ mod tests {
         // 3. Clean server shutdown via stop signal.
         BrokerServer::signal_stop(&pipe_name, &stop);
         handle.join().expect("broker thread join");
+    }
+
+    #[test]
+    fn load_allowed_user_sid_trusted_rejects_untrusted_owner() {
+        let dir = std::env::temp_dir().join(format!("bluecaster-sid-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sid_file = dir.join("broker_allowed_sid.txt");
+        let caller_sid = crate::pipe::current_user_sid().unwrap();
+        crate::fs::write_atomic_str(&sid_file, &format!("{caller_sid}\n")).expect("write SID file");
+
+        let owner = crate::fs::file_owner_sid_no_reparse(&sid_file).unwrap();
+        if !crate::fs::is_trusted_owner_sid(&owner) {
+            let err = load_allowed_user_sid_trusted(&sid_file).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        } else {
+            assert_eq!(load_allowed_user_sid_trusted(&sid_file).unwrap().as_deref(), Some(caller_sid.as_str()));
+            if !crate::fs::is_trusted_owner_sid(&caller_sid) {
+                let st = std::process::Command::new("icacls")
+                    .arg(&sid_file)
+                    .args(["/setowner", &format!("*{caller_sid}")])
+                    .status()
+                    .unwrap();
+                assert!(st.success(), "icacls /setowner failed");
+                let err = load_allowed_user_sid_trusted(&sid_file).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

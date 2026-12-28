@@ -664,6 +664,13 @@ pub fn assign_winusb_with_options(instance_id: &str, opts: &AssignOptions) -> Re
     // Write-Ahead Log (PREPARED): durably flush pre-takeover native driver metadata
     // BEFORE modifying DeviceInterfaceGUIDs, LowerFilters, or calling DiInstallDevice.
     let mut journal = if let Some(ref jp) = opts.journal_path {
+        if opts.trusted_pin_only {
+            match crate::fs::verify_trusted_owner_no_reparse(jp) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(DriverError::Journal(format!("{}: {e}", jp.display()))),
+            }
+        }
         let j = DriverJournal::write_prepared(jp, instance_id, previous.clone(), active_pin.clone(), false)
             .map_err(|e| DriverError::Journal(format!("{}: {e}", jp.display())))?;
         Some((jp.clone(), j))
@@ -928,9 +935,11 @@ pub fn restore_with_options(
     let now = set.driver_info(&data);
 
     let loaded_journal = match opts.journal_path.as_deref() {
-        Some(jp) => DriverJournal::load(jp)
-            .map_err(|e| DriverError::Journal(format!("{}: {e}", jp.display())))?
-            .filter(|j| j.instance_id.eq_ignore_ascii_case(instance_id)),
+        Some(jp) => {
+            let res = if opts.trusted_pin_only { DriverJournal::load_trusted(jp) } else { DriverJournal::load(jp) };
+            res.map_err(|e| DriverError::Journal(format!("{}: {e}", jp.display())))?
+                .filter(|j| j.instance_id.eq_ignore_ascii_case(instance_id))
+        }
         None => None,
     };
 
@@ -1276,8 +1285,9 @@ pub fn restore_dirty_journal_with_options(
     dry_run: bool,
     trusted_pin_only: bool,
 ) -> Result<DirtyJournalOutcome, DriverError> {
-    let entry = DriverJournal::load(journal_path)
-        .map_err(|e| DriverError::Journal(format!("cannot read {}: {e}", journal_path.display())))?;
+    let entry =
+        if trusted_pin_only { DriverJournal::load_trusted(journal_path) } else { DriverJournal::load(journal_path) }
+            .map_err(|e| DriverError::Journal(format!("cannot read {}: {e}", journal_path.display())))?;
     let Some(entry) = entry else {
         return Ok(DirtyJournalOutcome::Clean(None));
     };
@@ -1299,9 +1309,12 @@ pub fn restore_dirty_journal_with_options(
         return Ok(DirtyJournalOutcome::DirtyDryRun { instance_id: entry.instance_id, state: entry.state });
     }
     let trusted_pin = if trusted_pin_only {
-        crate::driver_journal::system_adapter_pin_path()
-            .and_then(|p| AdapterPin::load_no_reparse(&p).ok().flatten())
-            .filter(|p| p.matches_instance(&entry.instance_id))
+        match crate::driver_journal::system_adapter_pin_path() {
+            Some(p) => AdapterPin::load_trusted_no_reparse(&p)
+                .map_err(|e| DriverError::PinnedDriverGuard(format!("{}: {e}", p.display())))?
+                .filter(|p| p.matches_instance(&entry.instance_id)),
+            None => None,
+        }
     } else {
         None
     };

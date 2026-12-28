@@ -582,13 +582,13 @@ fn run(command: &Command) -> (u8, Value) {
 }
 
 /// Resolves server-side `%ProgramData%\BlueCaster\` paths strictly inside
-/// `LocalSystem` with reparse-point checks (NEVER trusting client paths).
+/// `LocalSystem` with reparse-point AND trusted owner SID verification (`S-1-5-18`
+/// or `S-1-5-32-544`, NEVER trusting client paths or user-owned directories).
 fn server_recovery_paths() -> Result<(PathBuf, PathBuf), String> {
     let dir = win_sys::driver_journal::system_recovery_dir()
         .ok_or_else(|| "cannot resolve ACL-hardened %ProgramData%\\BlueCaster\\ directory".to_string())?;
-    if win_sys::fs::is_reparse_point(&dir).unwrap_or(true) {
-        return Err(format!("refusing reparse-point recovery directory {}", dir.display()));
-    }
+    win_sys::fs::verify_trusted_owner_no_reparse(&dir)
+        .map_err(|e| format!("refusing untrusted recovery directory {}: {e}", dir.display()))?;
     Ok((
         dir.join(win_sys::driver_journal::DEFAULT_JOURNAL_FILE),
         dir.join(win_sys::driver_journal::DEFAULT_ADAPTER_PIN_FILE),
@@ -666,7 +666,21 @@ fn dispatch_broker_request(
             {
                 return BrokerResponse::rejected(&reason);
             }
-            let pin = match AdapterPin::load_no_reparse(&pin_path) {
+            match win_sys::fs::verify_trusted_owner_no_reparse(&journal_path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return BrokerResponse {
+                        exit_code: exit::FAILED,
+                        result: broker_error(
+                            Some("assign"),
+                            "journal",
+                            format!("untrusted server driver journal {}: {e}", journal_path.display()),
+                        ),
+                    };
+                }
+            }
+            let pin = match AdapterPin::load_trusted_no_reparse(&pin_path) {
                 Ok(p) => p.filter(|pin| pin.matches_instance(&instance_id)),
                 Err(e) => {
                     return BrokerResponse {
@@ -709,7 +723,7 @@ fn dispatch_broker_request(
                 Ok(p) => p,
                 Err(reason) => return BrokerResponse::rejected(&reason),
             };
-            let dirty_journal_instance = match DriverJournal::load(&journal_path) {
+            let dirty_journal_instance = match DriverJournal::load_trusted(&journal_path) {
                 Ok(entry) => entry.filter(DriverJournal::needs_recovery).map(|j| j.instance_id),
                 Err(e) => {
                     return BrokerResponse {
@@ -745,7 +759,7 @@ fn dispatch_broker_request(
             ) {
                 return BrokerResponse::rejected(&reason);
             }
-            let pin = match AdapterPin::load_no_reparse(&pin_path) {
+            let pin = match AdapterPin::load_trusted_no_reparse(&pin_path) {
                 Ok(p) => p.filter(|pin| pin.matches_instance(&instance_id)),
                 Err(e) => {
                     return BrokerResponse {
