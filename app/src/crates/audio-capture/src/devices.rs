@@ -560,15 +560,34 @@ pub fn activate_vb_cable_16ch(id: &str, headphone_name: Option<&str>) -> Result<
 
 /// Pre-stages `CABLE In 16ch` (renamed to `<headphone_name> (BlueCaster Hi-Fi)`,
 /// unhidden, and Hi-Fi policy verified) in parallel while BTstack initializes
-/// HCI and pages the headphone. Never alters Windows' default playback device —
-/// if the Bluetooth connect fails or aborts, `deactivate_vb_cable_16ch_for_idle`
-/// hides it right back without touching Speakers or wired earphones.
+/// HCI and pages the headphone. Never leaves Windows' default playback device
+/// stranded on the virtual cable — if Windows AudioSrv auto-promotes `CABLE In
+/// 16ch` while unhiding, immediately bounces default back to the prior real
+/// non-virtual endpoint.
 pub fn prestage_vb_cable_16ch(headphone_name: &str) {
+    prestage_vb_cable_16ch_preserving_default(headphone_name, None);
+}
+
+/// Variant of [`prestage_vb_cable_16ch`] allowing callers to pass their tracked
+/// `last_non_bt_default_id` so wired earphones / speakers are preserved even if
+/// Windows AudioSrv auto-promotes `CABLE In 16ch` upon unhide before A2DP connects.
+pub fn prestage_vb_cable_16ch_preserving_default(headphone_name: &str, preferred_non_virtual_default: Option<&str>) {
     let Some(ep) = find_vb_cable_16ch_endpoint() else {
         return;
     };
+    let restore_default = preferred_non_virtual_default
+        .filter(|id| !id.is_empty() && !is_any_vb_cable_id(id))
+        .map(str::to_string)
+        .or_else(|| default_render_device().filter(|id| !is_any_vb_cable_id(id)));
     if let Err(e) = activate_vb_cable_16ch(&ep.id, Some(headphone_name)) {
         tracing::debug!("virtual audio: parallel pre-stage for \"{headphone_name}\" skipped: {e}");
+        return;
+    }
+    if default_render_device().as_deref() == Some(ep.id.as_str())
+        && let Some(prev) = restore_default.or_else(|| pick_non_virtual_fallback_render_device(Some(&ep.id)))
+        && let Err(e) = set_default_render_device(&prev)
+    {
+        tracing::warn!("virtual audio: could not restore pre-stage default playback {prev}: {e}");
     } else {
         tracing::debug!("virtual audio: pre-staged \"{headphone_name} ({VIRTUAL_ADAPTER_BRAND})\" in parallel");
     }
@@ -618,14 +637,30 @@ pub fn deactivate_vb_cable_16ch_for_idle(preferred_restore_id: Option<&str>) {
     };
     let current_default = default_render_device();
     let default_is_cable = current_default.as_deref().is_some_and(|d| d == ep.id || is_any_vb_cable_id(d));
-    if default_is_cable {
-        let restore_id = preferred_restore_id
-            .filter(|id| !id.is_empty() && !is_any_vb_cable_id(id))
-            .map(str::to_string)
-            .or_else(|| pick_non_virtual_fallback_render_device(Some(&ep.id)));
+    let active_real_ids: Vec<String> = render_devices()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| {
+            !d.is_virtual
+                && d.id != ep.id
+                && !is_any_vb_cable_endpoint(&d.name, d.short_name.as_deref(), d.adapter_name.as_deref())
+        })
+        .map(|d| d.id)
+        .collect();
+    let valid_preferred = preferred_restore_id
+        .filter(|id| !id.is_empty() && !is_any_vb_cable_id(id) && active_real_ids.iter().any(|a| a == id));
+    if default_is_cable || valid_preferred.is_some_and(|p| current_default.as_deref() != Some(p)) {
+        let restore_id =
+            valid_preferred.map(str::to_string).or_else(|| pick_non_virtual_fallback_render_device(Some(&ep.id)));
         if let Some(real_id) = restore_id {
             if let Err(e) = set_default_render_device(&real_id) {
-                tracing::warn!("virtual audio: could not restore real default playback device {real_id}: {e}");
+                if let Some(fallback_id) = pick_non_virtual_fallback_render_device(Some(&ep.id))
+                    && fallback_id != real_id
+                {
+                    let _ = set_default_render_device(&fallback_id);
+                } else {
+                    tracing::warn!("virtual audio: could not restore real default playback device {real_id}: {e}");
+                }
             } else {
                 tracing::info!("virtual audio: restored default playback device before hiding virtual endpoint");
                 std::thread::sleep(std::time::Duration::from_millis(35));

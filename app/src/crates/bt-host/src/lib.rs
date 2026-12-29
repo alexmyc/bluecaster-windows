@@ -210,8 +210,12 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// No HCI event at all this long after power on: the controller does not
 /// answer HCI Reset (BTstack resends it every 200 ms)
 const INIT_NO_ANSWER: Duration = Duration::from_secs(5);
-/// Must exceed the HCI page timeout (~20 s)
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Must exceed HCI page timeout (~3.84 s) + L2CAP CONFIG_STALL (4 s) while
+/// preventing a single stalled attempt from starving connect retries.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Short wake-on-incoming-ACL retry backoff between Classic page attempts.
+const RETRY_BACKOFF: Duration = Duration::from_millis(450);
+const RETRY_BACKOFF_SLICE: Duration = Duration::from_millis(50);
 /// A channel the device accepted and has not configured after this: it
 /// never will (a Sony ULT WEAR answers within 50 ms, or not at all, #602).
 /// The connect starts over on a new link instead of waiting for
@@ -1988,6 +1992,35 @@ impl BtHost {
         self.shared.lock().target_auth_status
     }
 
+    /// Waits up to `duration` between connect retries in [`RETRY_BACKOFF_SLICE`]
+    /// steps, waking immediately (`Ok(true)`) if `addr` establishes an incoming
+    /// Classic ACL link while we pause, or `Err(ConnectFailure::Cancelled)`.
+    fn wait_retry_backoff(
+        &self,
+        addr: [u8; 6],
+        duration: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool, ConnectFailure> {
+        let deadline = Instant::now() + duration;
+        loop {
+            if cancelled() {
+                return Err(ConnectFailure::Cancelled);
+            }
+            if self.shared.lock().acl_link_to(&addr).is_some() {
+                return Ok(true);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(false);
+            }
+            match self.shared.wait(left.min(RETRY_BACKOFF_SLICE), true, |s| s.acl_link_to(&addr).is_some()) {
+                Wait::Done => return Ok(true),
+                Wait::Cancelled => return Err(ConnectFailure::Cancelled),
+                Wait::TimedOut => {}
+            }
+        }
+    }
+
     fn connect_retrying_keys(
         &self,
         addr: [u8; 6],
@@ -2053,11 +2086,8 @@ impl BtHost {
                     }
                     on_retry(attempt + 1, CONNECT_ATTEMPTS);
                     self.drop_acl_link(Duration::from_secs(5));
-                    for _ in 0..10 {
-                        if cancelled() {
-                            return Err(ConnectFailure::Cancelled);
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
+                    if self.wait_retry_backoff(addr, Duration::from_millis(1000), cancelled)? {
+                        role_enforced = false;
                     }
                     continue;
                 }
@@ -2088,11 +2118,8 @@ impl BtHost {
                         );
                         on_retry(attempt + 1, CONNECT_ATTEMPTS);
                         self.drop_acl_link(Duration::from_secs(5));
-                        for _ in 0..10 {
-                            if cancelled() {
-                                return Err(ConnectFailure::Cancelled);
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
+                        if self.wait_retry_backoff(addr, Duration::from_millis(1000), cancelled)? {
+                            role_enforced = false;
                         }
                         continue;
                     }
@@ -2126,11 +2153,8 @@ impl BtHost {
                 tracing::info!("the device ended the link that was already up: connecting again with a new link");
                 on_retry(attempt + 1, CONNECT_ATTEMPTS);
                 self.drop_acl_link(Duration::from_secs(5));
-                for _ in 0..10 {
-                    if cancelled() {
-                        return Err(ConnectFailure::Cancelled);
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+                if self.wait_retry_backoff(addr, Duration::from_millis(1000), cancelled)? {
+                    role_enforced = false;
                 }
                 continue;
             }
@@ -2169,12 +2193,10 @@ impl BtHost {
             attempt += 1;
             on_retry(attempt, CONNECT_ATTEMPTS);
             self.drop_acl_link(Duration::from_secs(5));
-            // Give both controllers a moment before paging again
-            for _ in 0..10 {
-                if cancelled() {
-                    return Err(ConnectFailure::Cancelled);
-                }
-                std::thread::sleep(Duration::from_millis(100));
+            // Give both controllers a short bounded settle window, waking
+            // immediately if the remote opens an incoming ACL link cleanly.
+            if self.wait_retry_backoff(addr, RETRY_BACKOFF, cancelled)? {
+                role_enforced = false;
             }
         }
     }
@@ -3290,5 +3312,34 @@ mod pairing_backup_tests {
         for bad in ["", "010203040506", "010203040506 - K 44", "010203040506 - X"] {
             assert!(PairingBackup::from_line(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn handover_page_timeout_and_retry_cadence_fit_within_budget() {
+        let page_timeout = Duration::from_micros(u64::from(app::HCI_PAGE_TIMEOUT_SLOTS) * 625);
+        assert_eq!(page_timeout, Duration::from_millis(3840));
+        assert!(CONNECT_TIMEOUT > page_timeout + CONFIG_STALL);
+        // Two full page timeouts + backoffs still leave plenty of room for Attempt 3 inside 12 s.
+        let two_retries = page_timeout * 2 + RETRY_BACKOFF * 2;
+        assert!(two_retries < Duration::from_millis(9_000), "two retries took {two_retries:?}");
+    }
+
+    #[test]
+    fn shared_retry_backoff_wakes_immediately_on_incoming_acl() {
+        let shared = Arc::new(Shared::default());
+        let addr = [0x68, 0x59, 0x32, 0x2A, 0x21, 0xCB];
+        let shared_tx = Arc::clone(&shared);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            shared_tx.update(|s| {
+                s.acl_links.push((0x0200, addr, true));
+            });
+        });
+        let started = Instant::now();
+        let w = shared.wait(Duration::from_millis(1_000), true, |s| s.acl_link_to(&addr).is_some());
+        let elapsed = started.elapsed();
+        t.join().unwrap();
+        assert_eq!(w, Wait::Done);
+        assert!(elapsed < Duration::from_millis(500), "backoff waited too long: {elapsed:?}");
     }
 }

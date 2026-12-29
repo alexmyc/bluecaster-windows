@@ -1379,6 +1379,9 @@ pub fn run(args: &[String]) -> i32 {
     // releases held keys if the core dies
     if let Ok(exe) = std::env::current_exe() {
         service.enable_hid_guard(exe);
+        if !startup_dry_run {
+            service.warm_hid_guard();
+        }
     }
     let state = {
         let (p1, p2, p3) = (proxy.clone(), proxy.clone(), proxy.clone());
@@ -2287,7 +2290,8 @@ fn run_auto_switch_loop(
     let mut sm = AutoSwitchMachine::new(&cfg.auto_switch);
     let mut handover: Option<HandoverTimer> = None;
     let mut standby_detector = StandbyAudioDetector::default();
-    let mut last_non_bt_default_id: Option<String> = None;
+    let mut last_non_bt_default_id: Option<String> = win_sys::audio_policy::current_non_bt_default_render_endpoint_id();
+    let mut prestage_thread: Option<std::thread::JoinHandle<()>> = None;
     let auto_tx_bt = auto_tx_shield.clone();
     let auto_tx_pwr = auto_tx_shield.clone();
     let adapter_id = cfg.effective_instance_id().unwrap_or_default();
@@ -2570,7 +2574,8 @@ fn run_auto_switch_loop(
                         tracing::info!("shutdown: restoring native Windows Bluetooth before exit");
                         let _ = win_sys::media_keys::pause_if_playing();
                         state.stop();
-                        ldac_auto::hide_virtual_endpoints_for_idle();
+                        join_prestage_thread(&mut prestage_thread);
+                        ldac_auto::hide_virtual_endpoints_for_idle_to(last_non_bt_default_id.as_deref());
                         ldac_auto::unquarantine_all_native_bt_profiles(&state.config_dir());
                         if !adapter_id.is_empty() {
                             if let Err(e) = crate::driver::restore_for_power_transition(&state, &adapter_id, &[]) {
@@ -2580,6 +2585,7 @@ fn run_auto_switch_loop(
                             let _ = crate::driver::restore_dirty(&state);
                         }
                     } else {
+                        join_prestage_thread(&mut prestage_thread);
                         ldac_auto::unquarantine_all_native_bt_profiles(&state.config_dir());
                     }
                 }
@@ -2593,6 +2599,7 @@ fn run_auto_switch_loop(
                     w.pause_and_release_radio();
                 }
                 if !cfg.auto_switch.dry_run {
+                    join_prestage_thread(&mut prestage_thread);
                     ldac_auto::unquarantine_all_native_bt_profiles(&state.config_dir());
                 }
                 return;
@@ -2611,7 +2618,8 @@ fn run_auto_switch_loop(
                         send_auto_paused_banner(false);
                         let _ = win_sys::media_keys::pause_if_playing();
                         state.stop();
-                        ldac_auto::hide_virtual_endpoints_for_idle();
+                        join_prestage_thread(&mut prestage_thread);
+                        ldac_auto::hide_virtual_endpoints_for_idle_to(last_non_bt_default_id.as_deref());
                         ldac_auto::unquarantine_all_native_bt_profiles(&state.config_dir());
                         if let Some(ref w) = bt_watcher {
                             w.pause_and_release_radio();
@@ -2712,7 +2720,8 @@ fn run_auto_switch_loop(
                     send_auto_paused_banner(false);
                     let _ = win_sys::media_keys::pause_if_playing();
                     state.stop();
-                    ldac_auto::hide_virtual_endpoints_for_idle();
+                    join_prestage_thread(&mut prestage_thread);
+                    ldac_auto::hide_virtual_endpoints_for_idle_to(last_non_bt_default_id.as_deref());
                     match crate::driver::restore(&state, &adapter_id, &[]) {
                         Ok(_) => {
                             if let Some(ref w) = bt_watcher {
@@ -2750,7 +2759,10 @@ fn run_auto_switch_loop(
                     }
                 }
                 if sm.active_target().is_some() {
-                    if stream_state == bluecaster_core::StreamState::Streaming {
+                    if stream_state == bluecaster_core::StreamState::Connecting && msg_key == "status.connecting_device"
+                    {
+                        let _ = sm.handle(SwitchInput::LdacHciReady, at);
+                    } else if stream_state == bluecaster_core::StreamState::Streaming {
                         let a1 = sm.handle(SwitchInput::LdacStreamConnected, at);
                         // Send `AutoSwitchState(switching=false)` BEFORE `AutoPausedBanner(true)`
                         // so the UI thread never races and wipes the banner.
@@ -2778,14 +2790,20 @@ fn run_auto_switch_loop(
                                 }
                             }
                         }
+                        let mut ctx = AutoExecCtx {
+                            state: &state,
+                            cfg_arc: &cfg_arc,
+                            cfg: &cfg,
+                            bt_watcher: bt_watcher.as_ref(),
+                            burst_shield: burst_shield.as_ref(),
+                            prestage_thread: &mut prestage_thread,
+                            last_non_bt_default_id: last_non_bt_default_id.as_deref(),
+                        };
                         execute_auto_actions(
-                            &state,
-                            &cfg_arc,
-                            &cfg,
+                            &mut ctx,
                             &mut sm,
                             a1,
                             &mut handover,
-                            bt_watcher.as_ref(),
                             &send_ui,
                             &send_auto_paused_banner,
                             &send_balloon,
@@ -2800,14 +2818,20 @@ fn run_auto_switch_loop(
                             Vec::new()
                         };
                         if !a_refused.is_empty() {
+                            let mut ctx = AutoExecCtx {
+                                state: &state,
+                                cfg_arc: &cfg_arc,
+                                cfg: &cfg,
+                                bt_watcher: bt_watcher.as_ref(),
+                                burst_shield: burst_shield.as_ref(),
+                                prestage_thread: &mut prestage_thread,
+                                last_non_bt_default_id: last_non_bt_default_id.as_deref(),
+                            };
                             execute_auto_actions(
-                                &state,
-                                &cfg_arc,
-                                &cfg,
+                                &mut ctx,
                                 &mut sm,
                                 a_refused,
                                 &mut handover,
-                                bt_watcher.as_ref(),
                                 &send_ui,
                                 &send_auto_paused_banner,
                                 &send_balloon,
@@ -2821,14 +2845,20 @@ fn run_auto_switch_loop(
                                 }
                             }
                             let a1 = sm.handle(SwitchInput::LdacStreamDisconnected { device_off }, at);
+                            let mut ctx = AutoExecCtx {
+                                state: &state,
+                                cfg_arc: &cfg_arc,
+                                cfg: &cfg,
+                                bt_watcher: bt_watcher.as_ref(),
+                                burst_shield: burst_shield.as_ref(),
+                                prestage_thread: &mut prestage_thread,
+                                last_non_bt_default_id: last_non_bt_default_id.as_deref(),
+                            };
                             execute_auto_actions(
-                                &state,
-                                &cfg_arc,
-                                &cfg,
+                                &mut ctx,
                                 &mut sm,
                                 a1,
                                 &mut handover,
-                                bt_watcher.as_ref(),
                                 &send_ui,
                                 &send_auto_paused_banner,
                                 &send_balloon,
@@ -2840,6 +2870,9 @@ fn run_auto_switch_loop(
             Ok(AutoCmd::ManualConnect(target)) => {
                 standby_detector.reset();
                 let now = Instant::now();
+                if let Some(id) = win_sys::audio_policy::current_non_bt_default_render_endpoint_id() {
+                    last_non_bt_default_id = Some(id);
+                }
                 sync_burst_shield(&sm, &cfg, &standby_detector, &last_non_bt_default_id, now);
                 let actions = sm.handle(SwitchInput::ManualConnect(target.clone()), now);
                 if !actions.is_empty() {
@@ -2859,14 +2892,20 @@ fn run_auto_switch_loop(
                     };
                     pre_switch_paused_active = paused;
                     handover = Some(HandoverTimer::start(&target, "manual_tray", now));
+                    let mut ctx = AutoExecCtx {
+                        state: &state,
+                        cfg_arc: &cfg_arc,
+                        cfg: &cfg,
+                        bt_watcher: bt_watcher.as_ref(),
+                        burst_shield: burst_shield.as_ref(),
+                        prestage_thread: &mut prestage_thread,
+                        last_non_bt_default_id: last_non_bt_default_id.as_deref(),
+                    };
                     execute_auto_actions(
-                        &state,
-                        &cfg_arc,
-                        &cfg,
+                        &mut ctx,
                         &mut sm,
                         actions,
                         &mut handover,
-                        bt_watcher.as_ref(),
                         &send_ui,
                         &send_auto_paused_banner,
                         &send_balloon,
@@ -2914,14 +2953,20 @@ fn run_auto_switch_loop(
                 }
                 let actions = sm.handle(SwitchInput::ManualRestore, Instant::now());
                 if !actions.is_empty() {
+                    let mut ctx = AutoExecCtx {
+                        state: &state,
+                        cfg_arc: &cfg_arc,
+                        cfg: &cfg,
+                        bt_watcher: bt_watcher.as_ref(),
+                        burst_shield: burst_shield.as_ref(),
+                        prestage_thread: &mut prestage_thread,
+                        last_non_bt_default_id: last_non_bt_default_id.as_deref(),
+                    };
                     execute_auto_actions(
-                        &state,
-                        &cfg_arc,
-                        &cfg,
+                        &mut ctx,
                         &mut sm,
                         actions,
                         &mut handover,
-                        bt_watcher.as_ref(),
                         &send_ui,
                         &send_auto_paused_banner,
                         &send_balloon,
@@ -2929,14 +2974,20 @@ fn run_auto_switch_loop(
                 } else if !cfg.auto_switch.dry_run
                     && matches!(ldac_auto::check_adapter_live(&cfg), WatchdogStatus::StrandedOnWinUsb)
                 {
+                    let mut ctx = AutoExecCtx {
+                        state: &state,
+                        cfg_arc: &cfg_arc,
+                        cfg: &cfg,
+                        bt_watcher: bt_watcher.as_ref(),
+                        burst_shield: burst_shield.as_ref(),
+                        prestage_thread: &mut prestage_thread,
+                        last_non_bt_default_id: last_non_bt_default_id.as_deref(),
+                    };
                     execute_auto_actions(
-                        &state,
-                        &cfg_arc,
-                        &cfg,
+                        &mut ctx,
                         &mut sm,
                         vec![SwitchAction::StopStreamAndRestoreAdapter],
                         &mut handover,
-                        bt_watcher.as_ref(),
                         &send_ui,
                         &send_auto_paused_banner,
                         &send_balloon,
@@ -2985,14 +3036,20 @@ fn run_auto_switch_loop(
                             connect_pause_armed = true;
                             local_codec_switch_pending = false;
                             handover = Some(HandoverTimer::start(&target, "early_reconnect_quarantined", after_pause));
+                            let mut ctx = AutoExecCtx {
+                                state: &state,
+                                cfg_arc: &cfg_arc,
+                                cfg: &cfg,
+                                bt_watcher: bt_watcher.as_ref(),
+                                burst_shield: burst_shield.as_ref(),
+                                prestage_thread: &mut prestage_thread,
+                                last_non_bt_default_id: last_non_bt_default_id.as_deref(),
+                            };
                             execute_auto_actions(
-                                &state,
-                                &cfg_arc,
-                                &cfg,
+                                &mut ctx,
                                 &mut sm,
                                 actions,
                                 &mut handover,
-                                bt_watcher.as_ref(),
                                 &send_ui,
                                 &send_auto_paused_banner,
                                 &send_balloon,
@@ -3042,14 +3099,20 @@ fn run_auto_switch_loop(
                             connect_pause_armed = true;
                             local_codec_switch_pending = false;
                             handover = Some(HandoverTimer::start(&target, "bt_default_shielded", now));
+                            let mut ctx = AutoExecCtx {
+                                state: &state,
+                                cfg_arc: &cfg_arc,
+                                cfg: &cfg,
+                                bt_watcher: bt_watcher.as_ref(),
+                                burst_shield: burst_shield.as_ref(),
+                                prestage_thread: &mut prestage_thread,
+                                last_non_bt_default_id: last_non_bt_default_id.as_deref(),
+                            };
                             execute_auto_actions(
-                                &state,
-                                &cfg_arc,
-                                &cfg,
+                                &mut ctx,
                                 &mut sm,
                                 actions,
                                 &mut handover,
-                                bt_watcher.as_ref(),
                                 &send_ui,
                                 &send_auto_paused_banner,
                                 &send_balloon,
@@ -3082,14 +3145,20 @@ fn run_auto_switch_loop(
                                 connect_pause_armed = true;
                                 local_codec_switch_pending = false;
                                 handover = Some(HandoverTimer::start(&target, source.as_str(), now));
+                                let mut ctx = AutoExecCtx {
+                                    state: &state,
+                                    cfg_arc: &cfg_arc,
+                                    cfg: &cfg,
+                                    bt_watcher: bt_watcher.as_ref(),
+                                    burst_shield: burst_shield.as_ref(),
+                                    prestage_thread: &mut prestage_thread,
+                                    last_non_bt_default_id: last_non_bt_default_id.as_deref(),
+                                };
                                 execute_auto_actions(
-                                    &state,
-                                    &cfg_arc,
-                                    &cfg,
+                                    &mut ctx,
                                     &mut sm,
                                     actions,
                                     &mut handover,
-                                    bt_watcher.as_ref(),
                                     &send_ui,
                                     &send_auto_paused_banner,
                                     &send_balloon,
@@ -3140,14 +3209,20 @@ fn run_auto_switch_loop(
                                 connect_pause_armed = true;
                                 local_codec_switch_pending = false;
                                 handover = Some(HandoverTimer::start(&target, source.as_str(), now));
+                                let mut ctx = AutoExecCtx {
+                                    state: &state,
+                                    cfg_arc: &cfg_arc,
+                                    cfg: &cfg,
+                                    bt_watcher: bt_watcher.as_ref(),
+                                    burst_shield: burst_shield.as_ref(),
+                                    prestage_thread: &mut prestage_thread,
+                                    last_non_bt_default_id: last_non_bt_default_id.as_deref(),
+                                };
                                 execute_auto_actions(
-                                    &state,
-                                    &cfg_arc,
-                                    &cfg,
+                                    &mut ctx,
                                     &mut sm,
                                     actions,
                                     &mut handover,
-                                    bt_watcher.as_ref(),
                                     &send_ui,
                                     &send_auto_paused_banner,
                                     &send_balloon,
@@ -3160,8 +3235,7 @@ fn run_auto_switch_loop(
                                 shield.release_all();
                             }
                         } else {
-                            if standby_detector.is_pc_audio_sustained()
-                                && !standby_detector.has_any_early_pause(now)
+                            if !standby_detector.has_any_early_pause(now)
                                 && let Some(id) = win_sys::audio_policy::current_non_bt_default_render_endpoint_id()
                             {
                                 last_non_bt_default_id = Some(id);
@@ -3207,14 +3281,20 @@ fn run_auto_switch_loop(
                                 }
                             }
                         }
+                        let mut ctx = AutoExecCtx {
+                            state: &state,
+                            cfg_arc: &cfg_arc,
+                            cfg: &cfg,
+                            bt_watcher: bt_watcher.as_ref(),
+                            burst_shield: burst_shield.as_ref(),
+                            prestage_thread: &mut prestage_thread,
+                            last_non_bt_default_id: last_non_bt_default_id.as_deref(),
+                        };
                         execute_auto_actions(
-                            &state,
-                            &cfg_arc,
-                            &cfg,
+                            &mut ctx,
                             &mut sm,
                             a1,
                             &mut handover,
-                            bt_watcher.as_ref(),
                             &send_ui,
                             &send_auto_paused_banner,
                             &send_balloon,
@@ -3226,14 +3306,20 @@ fn run_auto_switch_loop(
                             Vec::new()
                         };
                         if !a_refused.is_empty() {
+                            let mut ctx = AutoExecCtx {
+                                state: &state,
+                                cfg_arc: &cfg_arc,
+                                cfg: &cfg,
+                                bt_watcher: bt_watcher.as_ref(),
+                                burst_shield: burst_shield.as_ref(),
+                                prestage_thread: &mut prestage_thread,
+                                last_non_bt_default_id: last_non_bt_default_id.as_deref(),
+                            };
                             execute_auto_actions(
-                                &state,
-                                &cfg_arc,
-                                &cfg,
+                                &mut ctx,
                                 &mut sm,
                                 a_refused,
                                 &mut handover,
-                                bt_watcher.as_ref(),
                                 &send_ui,
                                 &send_auto_paused_banner,
                                 &send_balloon,
@@ -3241,14 +3327,20 @@ fn run_auto_switch_loop(
                         } else {
                             let device_off = msg_key == "status.device_off";
                             let a1 = sm.handle(SwitchInput::LdacStreamDisconnected { device_off }, now);
+                            let mut ctx = AutoExecCtx {
+                                state: &state,
+                                cfg_arc: &cfg_arc,
+                                cfg: &cfg,
+                                bt_watcher: bt_watcher.as_ref(),
+                                burst_shield: burst_shield.as_ref(),
+                                prestage_thread: &mut prestage_thread,
+                                last_non_bt_default_id: last_non_bt_default_id.as_deref(),
+                            };
                             execute_auto_actions(
-                                &state,
-                                &cfg_arc,
-                                &cfg,
+                                &mut ctx,
                                 &mut sm,
                                 a1,
                                 &mut handover,
-                                bt_watcher.as_ref(),
                                 &send_ui,
                                 &send_auto_paused_banner,
                                 &send_balloon,
@@ -3256,14 +3348,20 @@ fn run_auto_switch_loop(
                         }
                     }
                     let a2 = sm.handle(SwitchInput::Tick, now);
+                    let mut ctx = AutoExecCtx {
+                        state: &state,
+                        cfg_arc: &cfg_arc,
+                        cfg: &cfg,
+                        bt_watcher: bt_watcher.as_ref(),
+                        burst_shield: burst_shield.as_ref(),
+                        prestage_thread: &mut prestage_thread,
+                        last_non_bt_default_id: last_non_bt_default_id.as_deref(),
+                    };
                     execute_auto_actions(
-                        &state,
-                        &cfg_arc,
-                        &cfg,
+                        &mut ctx,
                         &mut sm,
                         a2,
                         &mut handover,
-                        bt_watcher.as_ref(),
                         &send_ui,
                         &send_auto_paused_banner,
                         &send_balloon,
@@ -3297,14 +3395,20 @@ fn run_auto_switch_loop(
                                 connect_pause_armed = true;
                                 local_codec_switch_pending = false;
                                 handover = Some(HandoverTimer::start(&target, source.as_str(), now));
+                                let mut ctx = AutoExecCtx {
+                                    state: &state,
+                                    cfg_arc: &cfg_arc,
+                                    cfg: &cfg,
+                                    bt_watcher: bt_watcher.as_ref(),
+                                    burst_shield: burst_shield.as_ref(),
+                                    prestage_thread: &mut prestage_thread,
+                                    last_non_bt_default_id: last_non_bt_default_id.as_deref(),
+                                };
                                 execute_auto_actions(
-                                    &state,
-                                    &cfg_arc,
-                                    &cfg,
+                                    &mut ctx,
                                     &mut sm,
                                     actions,
                                     &mut handover,
-                                    bt_watcher.as_ref(),
                                     &send_ui,
                                     &send_auto_paused_banner,
                                     &send_balloon,
@@ -3317,8 +3421,7 @@ fn run_auto_switch_loop(
                                 shield.release_all();
                             }
                         } else {
-                            if standby_detector.is_pc_audio_sustained()
-                                && !standby_detector.has_any_early_pause(now)
+                            if !standby_detector.has_any_early_pause(now)
                                 && let Some(id) = win_sys::audio_policy::current_non_bt_default_render_endpoint_id()
                             {
                                 last_non_bt_default_id = Some(id);
@@ -3338,25 +3441,79 @@ fn run_auto_switch_loop(
     }
 }
 
+fn join_prestage_thread(prestage_thread: &mut Option<std::thread::JoinHandle<()>>) {
+    if let Some(handle) = prestage_thread.take() {
+        let _ = handle.join();
+    }
+}
+
+fn unwind_rollback_audio_routing(mac: &str, target_name: Option<&str>, preferred_default_id: Option<&str>) {
+    if let Some(id) = preferred_default_id
+        && !id.is_empty()
+        && !audio_capture::is_any_vb_cable_id(id)
+    {
+        let _ = win_sys::audio_policy::unmute_non_system_sessions_on_endpoint(id);
+        let active_real =
+            audio_capture::render_devices().ok().is_some_and(|devs| devs.iter().any(|d| d.id == id && !d.is_virtual));
+        let cur = audio_capture::default_render_device();
+        if active_real && cur.as_deref() != Some(id) {
+            match audio_capture::set_default_render_device(id) {
+                Ok(()) => tracing::info!("ldac_auto: restored pre-handover default audio endpoint on rollback"),
+                Err(e) => tracing::debug!("ldac_auto: rollback default restore to {id} skipped: {e}"),
+            }
+        }
+    }
+    let _ = win_sys::audio_policy::unmute_non_system_sessions_for_bt_target_named(mac, target_name);
+    let mac = mac.to_string();
+    let target_name = target_name.map(str::to_string);
+    let preferred_default_id = preferred_default_id.map(str::to_string);
+    let _ = std::thread::Builder::new().name("rollback-audio-unwind".into()).spawn(move || {
+        for delay_ms in [600u64, 1200u64] {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            let cleared_bt =
+                win_sys::audio_policy::unmute_non_system_sessions_for_bt_target_named(&mac, target_name.as_deref());
+            let cleared_fb = preferred_default_id
+                .as_deref()
+                .map(win_sys::audio_policy::unmute_non_system_sessions_on_endpoint)
+                .unwrap_or(0);
+            if cleared_bt > 0 || cleared_fb > 0 {
+                tracing::info!(
+                    "ldac_auto: cleared {cleared_bt} BT + {cleared_fb} fallback stale muted app session(s) on rollback"
+                );
+            }
+        }
+    });
+}
+
+struct AutoExecCtx<'a> {
+    state: &'a Arc<CoreState>,
+    cfg_arc: &'a Arc<std::sync::Mutex<LdacConfig>>,
+    cfg: &'a LdacConfig,
+    bt_watcher: Option<&'a win_sys::bt_watch::NativeBtWatcher>,
+    burst_shield: Option<&'a win_sys::audio_policy::StandbyBurstShield>,
+    prestage_thread: &'a mut Option<std::thread::JoinHandle<()>>,
+    last_non_bt_default_id: Option<&'a str>,
+}
+
 fn take_key_sync_ui_note(send_balloon: &impl Fn(&str, String), ok: bool) -> Option<String> {
     let notice = crate::driver::take_key_sync_notice()?;
     send_balloon(&notice.title, notice.message);
     ok.then_some(notice.status_note)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_auto_actions(
-    state: &Arc<CoreState>,
-    cfg_arc: &Arc<std::sync::Mutex<LdacConfig>>,
-    cfg: &LdacConfig,
+    ctx: &mut AutoExecCtx<'_>,
     sm: &mut AutoSwitchMachine,
     actions: Vec<SwitchAction>,
     handover: &mut Option<HandoverTimer>,
-    bt_watcher: Option<&win_sys::bt_watch::NativeBtWatcher>,
     send_ui: &impl Fn(&AutoSwitchMachine, Option<String>),
     send_auto_paused_banner: &impl Fn(bool),
     send_balloon: &impl Fn(&str, String),
 ) {
+    let state = ctx.state;
+    let cfg_arc = ctx.cfg_arc;
+    let cfg = ctx.cfg;
+    let bt_watcher = ctx.bt_watcher;
     for action in actions {
         match action {
             SwitchAction::Notify(msg) => {
@@ -3402,18 +3559,7 @@ fn execute_auto_actions(
                             timer.mark_winusb_ready(now);
                         }
                         let next = sm.handle(SwitchInput::DriverSwitchOk, now);
-                        execute_auto_actions(
-                            state,
-                            cfg_arc,
-                            cfg,
-                            sm,
-                            next,
-                            handover,
-                            bt_watcher,
-                            send_ui,
-                            send_auto_paused_banner,
-                            send_balloon,
-                        );
+                        execute_auto_actions(ctx, sm, next, handover, send_ui, send_auto_paused_banner, send_balloon);
                     }
                     Err(e) => {
                         if let Some(watcher) = bt_watcher {
@@ -3421,18 +3567,7 @@ fn execute_auto_actions(
                         }
                         *handover = None;
                         let next = sm.handle(SwitchInput::DriverSwitchFailed(e.code), Instant::now());
-                        execute_auto_actions(
-                            state,
-                            cfg_arc,
-                            cfg,
-                            sm,
-                            next,
-                            handover,
-                            bt_watcher,
-                            send_ui,
-                            send_auto_paused_banner,
-                            send_balloon,
-                        );
+                        execute_auto_actions(ctx, sm, next, handover, send_ui, send_auto_paused_banner, send_balloon);
                         send_ui(sm, Some(native_label));
                     }
                 }
@@ -3441,13 +3576,18 @@ fn execute_auto_actions(
                 send_ui(sm, Some(format!("Connecting {}...", target.name)));
                 // Pre-stage `<Headphone> (BlueCaster Hi-Fi)` in parallel while BTstack
                 // initializes HCI & pages the headphone (saves ~250-300 ms on t2->t3
-                // without changing Windows' default output until A2DP connects).
+                // without leaving Windows' default output stranded if A2DP fails).
                 if !cfg.auto_switch.dry_run {
+                    join_prestage_thread(ctx.prestage_thread);
                     let prestage_name = target.name.clone();
-                    std::thread::Builder::new()
+                    let preserve_default = ctx.last_non_bt_default_id.map(str::to_string);
+                    *ctx.prestage_thread = std::thread::Builder::new()
                         .name("virtual-prestage".into())
                         .spawn(move || {
-                            audio_capture::prestage_vb_cable_16ch(&prestage_name);
+                            audio_capture::prestage_vb_cable_16ch_preserving_default(
+                                &prestage_name,
+                                preserve_default.as_deref(),
+                            );
                         })
                         .ok();
                 }
@@ -3468,6 +3608,12 @@ fn execute_auto_actions(
                 *handover = None;
                 let adapter_id = cfg.effective_instance_id().unwrap_or_default();
                 let native_label = cfg.native_bt_status_label();
+                let rollback_mac = sm.rollback_target_mac_on_restore().map(str::to_string);
+                let rollback_name =
+                    rollback_mac.as_deref().and_then(|mac| cfg.find_target(mac).map(|t| t.name.clone()));
+                if let Some(shield) = ctx.burst_shield {
+                    shield.release_all();
+                }
                 send_auto_paused_banner(false);
                 send_ui(sm, Some("Restoring native Windows BT...".into()));
                 // Pause active media ONLY when leaving an active headphone session
@@ -3478,8 +3624,9 @@ fn execute_auto_actions(
                 }
                 state.stop();
                 if !cfg.auto_switch.dry_run {
+                    join_prestage_thread(ctx.prestage_thread);
                     // Ensure default playback is back on real output and virtual endpoint is hidden
-                    ldac_auto::hide_virtual_endpoints_for_idle();
+                    ldac_auto::hide_virtual_endpoints_for_idle_to(ctx.last_non_bt_default_id);
                     // On explicit Disconnect (`ManualRestore`), quarantine ONLY the just-disconnected
                     // device's BTHENUM audio/AVRCP/HFP profile nodes BEFORE `BTHUSB` reloads so Windows
                     // cannot send a delayed post-restore reconnection probe that glitches/pauses active
@@ -3497,18 +3644,22 @@ fn execute_auto_actions(
                     };
                     match restore_res {
                         Ok(_) => {
+                            if let Some(ref mac) = rollback_mac {
+                                unwind_rollback_audio_routing(
+                                    mac,
+                                    rollback_name.as_deref(),
+                                    ctx.last_non_bt_default_id,
+                                );
+                            }
                             if let Some(watcher) = bt_watcher {
                                 watcher.resume();
                             }
                             let next = sm.handle(SwitchInput::DriverRestoreOk, Instant::now());
                             execute_auto_actions(
-                                state,
-                                cfg_arc,
-                                cfg,
+                                ctx,
                                 sm,
                                 next,
                                 handover,
-                                bt_watcher,
                                 send_ui,
                                 send_auto_paused_banner,
                                 send_balloon,
@@ -3520,13 +3671,10 @@ fn execute_auto_actions(
                             let _ = take_key_sync_ui_note(send_balloon, false);
                             let next = sm.handle(SwitchInput::DriverRestoreFailed(e.code), Instant::now());
                             execute_auto_actions(
-                                state,
-                                cfg_arc,
-                                cfg,
+                                ctx,
                                 sm,
                                 next,
                                 handover,
-                                bt_watcher,
                                 send_ui,
                                 send_auto_paused_banner,
                                 send_balloon,
@@ -3536,18 +3684,7 @@ fn execute_auto_actions(
                     }
                 } else {
                     let next = sm.handle(SwitchInput::DriverRestoreOk, Instant::now());
-                    execute_auto_actions(
-                        state,
-                        cfg_arc,
-                        cfg,
-                        sm,
-                        next,
-                        handover,
-                        bt_watcher,
-                        send_ui,
-                        send_auto_paused_banner,
-                        send_balloon,
-                    );
+                    execute_auto_actions(ctx, sm, next, handover, send_ui, send_auto_paused_banner, send_balloon);
                     send_ui(sm, Some("Native BT (dry-run)".into()));
                 }
             }

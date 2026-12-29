@@ -862,6 +862,22 @@ impl Service {
         *self.inner.hid.guard_exe.lock().unwrap_or_else(|e| e.into_inner()) = Some(exe);
     }
 
+    /// Pre-spawns the HID guard executable on a background thread during
+    /// Standby startup so first-session OS/antivirus launch overhead never
+    /// steals time from the initial Bluetooth handover window.
+    pub fn warm_hid_guard(&self) {
+        if !self.inner.hid_wanted()
+            || self.inner.hid.helper_config.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            || self.inner.hid.guard_exe.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        {
+            return;
+        }
+        let inner = self.inner.clone();
+        let _ = std::thread::Builder::new().name("hid-guard-warm".into()).spawn(move || {
+            let _ = inner.hid.guard_section();
+        });
+    }
+
     /// Input goes through the input helper (`exe --input-helper ...`,
     /// crate input-helper) instead of this process's `SendInput` and the
     /// guard: in a service as SYSTEM in the console session, else a plain

@@ -52,9 +52,9 @@ pub const DEVICE_OFF_DISCONNECT_DEBOUNCE: Duration = Duration::from_millis(400);
 pub const DEFAULT_DISCONNECT_DEBOUNCE_MS: u64 = 3500;
 
 /// Default connect-timeout watchdog (ms): if `StreamState::Streaming` is not
-/// established within 12 s after WinUSB is ready, automatically abort and
-/// restore native Windows Bluetooth.
-pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 12_000;
+/// established within 15 s after HCI becomes ready (`t2_hci_ready`),
+/// automatically abort and restore native Windows Bluetooth.
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000;
 
 /// Global post-restore `BTHUSB` settle guard across all targets (`1.0 s`) so
 /// immediate Windows PnP re-enumeration noise right after `bluecaster-driver restore`
@@ -166,9 +166,9 @@ pub struct AutoSwitchConfig {
     /// auto-restoring native Windows Bluetooth (default: 3500 ms).
     #[serde(default = "default_disconnect_debounce_ms")]
     pub disconnect_debounce_ms: u64,
-    /// Maximum milliseconds allowed to establish A2DP streaming after WinUSB
-    /// handover before automatically rolling back to native Windows Bluetooth
-    /// (default: 12000 ms).
+    /// Milliseconds allowed to establish A2DP streaming once HCI is ready
+    /// (`t2_hci_ready`) before automatically rolling back to native Windows
+    /// Bluetooth (default: 15000 ms).
     #[serde(default = "default_connect_timeout_ms")]
     pub connect_timeout_ms: u64,
     pub reconnect_cooldown_secs: u64,
@@ -405,10 +405,16 @@ pub fn enforce_virtual_endpoint_policy_on_startup() {
 }
 
 /// Idle/disconnect/exit safety net: restores a real playback device (e.g.
-/// `Speakers (Realtek(R) Audio)`) if Windows is on any VB-CABLE endpoint, then
-/// hides both `CABLE In 16ch` and `CABLE Input`.
+/// `Speakers (Realtek(R) Audio)` or tracked wired earphones) if Windows is on
+/// any VB-CABLE endpoint, then hides both `CABLE In 16ch` and `CABLE Input`.
 pub fn hide_virtual_endpoints_for_idle() {
-    audio_capture::deactivate_vb_cable_16ch_for_idle(None);
+    hide_virtual_endpoints_for_idle_to(None);
+}
+
+/// Variant of [`hide_virtual_endpoints_for_idle`] that prefers restoring
+/// `preferred_restore_id` (e.g. tracked wired USB-C earphones) if active.
+pub fn hide_virtual_endpoints_for_idle_to(preferred_restore_id: Option<&str>) {
+    audio_capture::deactivate_vb_cable_16ch_for_idle(preferred_restore_id);
 }
 
 impl LdacConfig {
@@ -1330,6 +1336,10 @@ pub enum SwitchInput {
     AdoptWinUsbSession(TargetHeadphone),
     DriverSwitchOk,
     DriverSwitchFailed(String),
+    /// Driver switch completed and BTstack finished HCI initialization (`t2_hci_ready`).
+    /// Refreshes the connect-timeout deadline so cold-start guard/WinUSB overhead
+    /// never steals time from Bluetooth paging and connection retries.
+    LdacHciReady,
     /// Intentional local codec/device reconnect (ignored by disconnect timer).
     LocalSwitchStarted,
     LdacStreamConnected,
@@ -1531,6 +1541,17 @@ impl AutoSwitchMachine {
         }
     }
 
+    /// Returns the Bluetooth MAC address when `RestoringNative` is rolling
+    /// back a failed or timed-out automatic/manual connect (`ConnectRefused` or
+    /// `ConnectTimeout`) so any `AudioSes`-persisted mute from pre-takeover
+    /// shielding can be cleared after `BTHUSB` reloads.
+    pub fn rollback_target_mac_on_restore(&self) -> Option<&str> {
+        match &self.pending_restore {
+            Some((mac, RestoreKind::ConnectRefused | RestoreKind::ConnectTimeout)) => Some(mac.as_str()),
+            _ => None,
+        }
+    }
+
     /// True if `mac` is currently blocked by the global post-restore settle
     /// guard or its per-MAC reconnect cooldown.
     pub fn is_mac_in_cooldown(&self, mac: &str, now: Instant) -> bool {
@@ -1646,6 +1667,11 @@ impl AutoSwitchMachine {
                     actions.push(SwitchAction::Notify(format!(
                         "BlueCaster Hi-Fi switch aborted ({reason}); staying on native Windows Bluetooth"
                     )));
+                }
+            }
+            SwitchInput::LdacHciReady => {
+                if let SwitchPhase::LdacActive { has_streamed: false, connecting_since, .. } = &mut self.phase {
+                    *connecting_since = Some(now);
                 }
             }
             SwitchInput::LocalSwitchStarted => {
@@ -2757,5 +2783,33 @@ mod tests {
         cfg.audio.adaptive_bitrate = false;
         let ap_cbr = cfg.build_transparent_profile_with_virtual(&aac_hp, None);
         assert!(!ap_cbr.abr, "explicit AAC CBR override must disable VBR");
+    }
+
+    #[test]
+    fn hci_ready_refreshes_connect_timeout_budget_after_startup_stall() {
+        let cfg = AutoSwitchConfig {
+            enabled: true,
+            disconnect_debounce_secs: 4,
+            disconnect_debounce_ms: 3500,
+            connect_timeout_ms: 12_000,
+            reconnect_cooldown_secs: 15,
+            poll_interval_ms: 200,
+            dry_run: true,
+        };
+        let mut sm = AutoSwitchMachine::new(&cfg);
+        let dev = test_headphone("Test Speaker", "00:11:22:33:44:03", "sbc");
+        let t0 = Instant::now();
+
+        let _ = sm.handle(SwitchInput::NativeTargetConnected(dev), t0);
+        let _ = sm.handle(SwitchInput::DriverSwitchOk, t0 + Duration::from_secs(1));
+        // Simulate a 4 s cold-start stall before HCI reports ready (`t2_hci_ready`).
+        let _ = sm.handle(SwitchInput::LdacHciReady, t0 + Duration::from_secs(5));
+        // At +14 s from t0 (+9 s from LdacHciReady), 12 s timeout must NOT fire prematurely.
+        assert!(sm.handle(SwitchInput::Tick, t0 + Duration::from_secs(14)).is_empty());
+        // At +17.1 s from t0 (+12.1 s from LdacHciReady), rollback triggers cleanly without pausing wired media.
+        let rb = sm.handle(SwitchInput::Tick, t0 + Duration::from_millis(17_100));
+        assert!(rb.contains(&SwitchAction::StopStreamAndRestoreAdapter));
+        assert_eq!(sm.rollback_target_mac_on_restore(), Some("00:11:22:33:44:03"));
+        assert!(!sm.should_pause_media_on_restore());
     }
 }

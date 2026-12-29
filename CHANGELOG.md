@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.1.2] - 2026-12-29
+
+Fix automatic native-to-WinUSB Bluetooth handover stalls/timeouts and restore clean audio routing & per-app unmute state on rollback.
+
+### Fixed
+- **Eliminated First-Session `--hid-guard` Spawn Stall & Timeout Starvation (`core::hid`, `core::resident`, `core::ldac_auto`):**
+  - Added asynchronous `Service::warm_hid_guard()` pre-spawning at Standby startup (`hid-guard-warm`), removing the `2.7–4.0 s` cold-start OS/antivirus executable launch stall from the first automatic handover critical path.
+  - Added `SwitchInput::LdacHciReady` (fired at `t2_hci_ready`) to reset the connect-timeout deadline once BTstack finishes HCI initialization, raised `DEFAULT_CONNECT_TIMEOUT_MS` to `15_000 ms`, and added unit test `hci_ready_refreshes_connect_timeout_budget_after_startup_stall`.
+- **Post-`AssignWinUsb` WinUSB Interface Readiness Polling (`hci-transport::usb`):**
+  - Added bounded WinUSB open/claim settle retries (`WINUSB_OPEN_RETRY_BUDGET = 2_000 ms`, `150 ms` interval) via `is_transient_winusb_open_error` on transient post-PnP driver swap errors (`ERROR_NOT_SUPPORTED`, `ERROR_GEN_FAILURE`, `ERROR_DEVICE_NOT_CONNECTED`, `WrongDriver`, `NoneFound`) without adding delay when the first open succeeds (`transient_winusb_open_errors_retry_while_permanent_errors_stop`).
+- **Responsive Classic HCI Page Timeout & Wake-on-Incoming-ACL Retry Backoff (`bt-host::app`, `bt-host::lib`):**
+  - Reduced Classic HCI page timeout from `20.48 s` (`0x8000`) to `3.84 s` (`HCI_PAGE_TIMEOUT_SLOTS = 0x1800`) and `CONNECT_TIMEOUT` to `10 s` so a single stalled page never starves multi-attempt retries.
+  - Replaced blind `1,000 ms` retry sleeps with `wait_retry_backoff` (`450 ms` bounded settle in `50 ms` slices on `Shared::wait`), waking immediately when a headphone or speaker opens an incoming Classic ACL link cleanly during backoff and re-checking LE HID Central role coexistence (`handover_page_timeout_and_retry_cadence_fit_within_budget`, `shared_retry_backoff_wakes_immediately_on_incoming_acl`).
+- **Clean Rollback Audio Routing & `AudioSes` Mute Unwinding (`win-sys::audio_policy`, `audio-capture::devices`, `core::ldac_auto`, `core::resident`):**
+  - Added `prestage_vb_cable_16ch_preserving_default` so parallel virtual-endpoint pre-staging bounces default output back immediately if Windows `AudioSrv` auto-promotes `CABLE In 16ch` before A2DP connects.
+  - Synchronized `virtual-prestage` join before hiding virtual endpoints, preserved the tracked non-BT default playback device (`last_non_bt_default_id`, e.g. wired USB-C earphones) across `hide_virtual_endpoints_for_idle_to` and `unwind_rollback_audio_routing`, released `StandbyBurstShield` immediately on restore, and added `unmute_non_system_sessions_on_endpoint` / `unmute_non_system_sessions_for_bt_target` to clear `AudioSes`-persisted per-app software mutes after `BTHUSB` reloads (`unmute_non_system_sessions_handles_unknown_endpoint_and_mac`).
+
+---
+
 ## [2.1.1] - 2026-12-28
 
 Security, locale portability, memory-hygiene, and reproducible offline source-archive polish closing remaining Medium and Low audit findings.

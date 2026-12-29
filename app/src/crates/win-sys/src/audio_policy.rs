@@ -633,6 +633,98 @@ fn mute_non_system_sessions_on_device(device: &IMMDevice) -> Vec<ISimpleAudioVol
     muted
 }
 
+/// Clears any muted non-system software app sessions (`ISimpleAudioVolume`)
+/// on a render endpoint without modifying hardware `IAudioEndpointVolume`.
+/// Returns how many muted sessions were unmuted.
+fn unmute_non_system_sessions_on_device(device: &IMMDevice) -> usize {
+    let mut unmuted = 0usize;
+    // SAFETY: `device` is a live COM `IMMDevice`; activates its session manager.
+    let Ok(manager) = (unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }) else {
+        return 0;
+    };
+    // SAFETY: `manager` is a valid COM `IAudioSessionManager2`.
+    let Ok(sessions) = (unsafe { manager.GetSessionEnumerator() }) else {
+        return 0;
+    };
+    // SAFETY: `sessions` is a valid COM `IAudioSessionEnumerator`.
+    let n = unsafe { sessions.GetCount() }.unwrap_or(0);
+    for s in 0..n {
+        // SAFETY: `s < n` is within `sessions` bounds.
+        let Ok(control) = (unsafe { sessions.GetSession(s) }) else { continue };
+        // SAFETY: `control` is a valid COM `IAudioSessionControl`.
+        if unsafe { control.GetState() }.is_ok_and(|st| st == AudioSessionStateExpired) {
+            continue;
+        }
+        let Ok(control2) = control.cast::<IAudioSessionControl2>() else { continue };
+        // SAFETY: `control2` is a valid COM `IAudioSessionControl2`.
+        if unsafe { control2.IsSystemSoundsSession() } == S_OK {
+            continue;
+        }
+        let Ok(simple) = control.cast::<ISimpleAudioVolume>() else { continue };
+        // SAFETY: `simple` is a valid COM `ISimpleAudioVolume`.
+        let is_muted = unsafe { simple.GetMute() }.map(|b| b.as_bool()).unwrap_or(false);
+        // SAFETY: `simple` is valid; null event context GUID is permitted by WASAPI.
+        if is_muted && unsafe { simple.SetMute(false, std::ptr::null()) }.is_ok() {
+            unmuted += 1;
+        }
+    }
+    unmuted
+}
+
+/// Clears any stale `ISimpleAudioVolume` software mutes on non-system app
+/// sessions (e.g. Chrome) bound to `endpoint_id`.
+pub fn unmute_non_system_sessions_on_endpoint(endpoint_id: &str) -> usize {
+    if endpoint_id.is_empty() {
+        return 0;
+    }
+    let Ok(_com) = ComApartment::init_mta() else { return 0 };
+    let Ok(en) = enumerator() else { return 0 };
+    let Ok(device) = render_device(&en, Some(endpoint_id)) else { return 0 };
+    unmute_non_system_sessions_on_device(&device)
+}
+
+/// Clears any `AudioSes`-persisted software `ISimpleAudioVolume` mutes on active
+/// native Windows Bluetooth render endpoints matching `target_mac` (after
+/// `BTHUSB` reloads on handover rollback) without touching hardware AVRCP volume.
+pub fn unmute_non_system_sessions_for_bt_target(target_mac: &str) -> usize {
+    unmute_non_system_sessions_for_bt_target_named(target_mac, None)
+}
+
+/// Like [`unmute_non_system_sessions_for_bt_target`], also matching `BTHHFENUM\`
+/// Hands-Free endpoints when `target_name` is supplied.
+pub fn unmute_non_system_sessions_for_bt_target_named(target_mac: &str, target_name: Option<&str>) -> usize {
+    if target_mac.trim().is_empty() {
+        return 0;
+    }
+    let Ok(_com) = ComApartment::init_mta() else { return 0 };
+    let Ok(en) = enumerator() else { return 0 };
+    // SAFETY: plain COM enumeration on active render endpoints only.
+    let Ok(collection) = (unsafe { en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }) else {
+        return 0;
+    };
+    // SAFETY: `collection` is a valid COM `IMMDeviceCollection`.
+    let count = unsafe { collection.GetCount() }.unwrap_or(0);
+    let mac_hex = target_mac.replace(':', "").to_ascii_lowercase();
+    let targets = target_name.map(|name| vec![(target_mac.to_string(), name.to_string())]).unwrap_or_default();
+    let mut total = 0usize;
+    for i in 0..count {
+        // SAFETY: `i < count` is within `collection` bounds.
+        let Ok(device) = (unsafe { collection.Item(i) }) else { continue };
+        // SAFETY: `device` is a valid COM `IMMDevice`; read-only property store query.
+        let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else { continue };
+        let Some(dev_id) = string_property(&store, &PKEY_AUDIO_ENDPOINT_DEV_ID) else { continue };
+        let friendly = string_property(&store, &PKEY_Device_FriendlyName).unwrap_or_default();
+        let lower_id = dev_id.to_ascii_lowercase();
+        let matched = extract_bt_a2dp_mac(&dev_id).is_some_and(|m| m.eq_ignore_ascii_case(target_mac))
+            || (!mac_hex.is_empty() && lower_id.contains("bthenum\\") && lower_id.contains(&mac_hex))
+            || (!targets.is_empty() && match_bt_target_endpoint(&dev_id, &friendly, &targets).is_some());
+        if matched {
+            total += unmute_non_system_sessions_on_device(&device);
+        }
+    }
+    total
+}
+
 /// RAII pre-takeover software session mute guard strictly scoped to ONE target
 /// device's transient Windows native Classic Bluetooth A2DP Stereo endpoint
 /// (`BTHENUM\{0000110B-...}` matching `target_mac`).
@@ -2659,5 +2751,13 @@ mod tests {
         shield.set_armed(false, Vec::new(), None);
         shield.release_all();
         drop(shield);
+    }
+
+    #[test]
+    fn unmute_non_system_sessions_handles_unknown_endpoint_and_mac() {
+        assert_eq!(unmute_non_system_sessions_on_endpoint(""), 0);
+        assert_eq!(unmute_non_system_sessions_on_endpoint("{0.0.0.00000000}.{does-not-exist}"), 0);
+        assert_eq!(unmute_non_system_sessions_for_bt_target(""), 0);
+        assert_eq!(unmute_non_system_sessions_for_bt_target("DE:AD:BE:EF:00:01"), 0);
     }
 }

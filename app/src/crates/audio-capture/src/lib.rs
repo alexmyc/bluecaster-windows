@@ -38,8 +38,9 @@ pub use devices::{
     ensure_inferior_cable_input_hidden, find_vb_cable_16ch_endpoint, format_dynamic_endpoint_name,
     is_any_vb_cable_endpoint, is_any_vb_cable_id, is_inferior_vb_cable_input, is_vb_cable_16ch, is_vb_cable_16ch_id,
     mic_capture_active, mic_recorders, mix_format, mix_rate, paired_capture_device, pick_non_virtual_fallback_id,
-    pick_non_virtual_fallback_render_device, pick_vb_cable_16ch, prestage_vb_cable_16ch, read_vb_cable_latency_config,
-    render_devices, restore_endpoint_sessions_volume, set_default_capture_device, set_default_render_device,
+    pick_non_virtual_fallback_render_device, pick_vb_cable_16ch, prestage_vb_cable_16ch,
+    prestage_vb_cable_16ch_preserving_default, read_vb_cable_latency_config, render_devices,
+    restore_endpoint_sessions_volume, set_default_capture_device, set_default_render_device,
     set_device_stereo_24bit_48khz, set_endpoint_friendly_name, set_endpoint_visibility,
 };
 pub use format::{DEFAULT_RATE, Format, SampleFormat};

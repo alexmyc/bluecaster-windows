@@ -358,12 +358,33 @@ pub fn last_opened_instance() -> Option<String> {
     LAST_OPENED_INSTANCE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Bounded wait for a freshly WinUSB-assigned device's USB interface and
+/// WinUSB driver stack to settle after `DiInstallDevice`.
+const WINUSB_OPEN_RETRY_BUDGET: Duration = Duration::from_millis(2_000);
+const WINUSB_OPEN_RETRY_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Returns true when a USB adapter open failure is a transient post-PnP driver
+/// swap condition worth polling again within [`WINUSB_OPEN_RETRY_BUDGET`].
+pub(crate) fn is_transient_winusb_open_error(failure: &OpenFailure, expect_specific_adapter: bool) -> bool {
+    match failure {
+        OpenFailure::WrongDriver { .. } | OpenFailure::NoneFound => expect_specific_adapter,
+        OpenFailure::Open { refusal, code, .. } | OpenFailure::Claim { refusal, code, .. } => {
+            matches!(code, Some(2 | 5 | 21 | 31 | 32 | 50 | 170 | 1167))
+                || matches!(refusal, OpenRefusal::NotFound | OpenRefusal::Disconnected | OpenRefusal::Busy)
+                || (matches!(refusal, OpenRefusal::PermissionDenied) && *code == Some(5))
+        }
+        OpenFailure::NoHciEndpoints { .. } => false,
+    }
+}
+
 /// How Windows refused to open an adapter or its interface (nusb's kind of
 /// error)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenRefusal {
     /// Another program (or driver) holds it
     Busy,
+    /// Not found during PnP transition
+    NotFound,
     /// It went away
     Disconnected,
     PermissionDenied,
@@ -374,6 +395,7 @@ impl From<nusb::ErrorKind> for OpenRefusal {
     fn from(kind: nusb::ErrorKind) -> Self {
         match kind {
             nusb::ErrorKind::Busy => OpenRefusal::Busy,
+            nusb::ErrorKind::NotFound => OpenRefusal::NotFound,
             nusb::ErrorKind::Disconnected => OpenRefusal::Disconnected,
             nusb::ErrorKind::PermissionDenied => OpenRefusal::PermissionDenied,
             _ => OpenRefusal::Other,
@@ -1349,19 +1371,17 @@ fn descriptors(device: &Device) -> UsbDescriptors {
     UsbDescriptors { device: device.device_descriptor().as_bytes().to_vec(), configurations, summary }
 }
 
-impl HciBackend for UsbTransport {
-    fn is_async(&self) -> bool {
-        true
-    }
+struct OpenedUsbCandidate {
+    info: DeviceInfo,
+    device: Device,
+    interface: Interface,
+    endpoints: (u8, u8, u8),
+}
 
-    fn open(&mut self, upstream: Upstream) -> Result<(), String> {
-        self.close();
-        // The first adapter that opens: one another program holds is
-        // skipped, as v1's usb_open tried every device
+impl UsbTransport {
+    fn open_once(&self) -> Result<OpenedUsbCandidate, String> {
         let mut last_error = String::new();
-        let mut opened = None;
         set_open_failure(None);
-        tracing::debug!("USB: opening an adapter ({:?})", self.selector);
         let candidates = self.find().inspect_err(|_| {
             if last_open_failure().is_none() {
                 set_open_failure(Some(OpenFailure::NoneFound));
@@ -1410,9 +1430,8 @@ impl HciBackend for UsbTransport {
                     Ok((device, interface, endpoints))
                 });
             match attempt {
-                Ok(o) => {
-                    opened = Some((info, o));
-                    break;
+                Ok((device, interface, endpoints)) => {
+                    return Ok(OpenedUsbCandidate { info, device, interface, endpoints });
                 }
                 Err((e, failure)) => {
                     // A warning for the adapter meant to open; another one
@@ -1429,8 +1448,43 @@ impl HciBackend for UsbTransport {
                 }
             }
         }
-        let Some((info, (device, interface, (event_addr, acl_in_addr, acl_out_addr)))) = opened else {
-            return Err(last_error);
+        Err(last_error)
+    }
+}
+
+impl HciBackend for UsbTransport {
+    fn is_async(&self) -> bool {
+        true
+    }
+
+    fn open(&mut self, upstream: Upstream) -> Result<(), String> {
+        self.close();
+        tracing::debug!("USB: opening an adapter ({:?})", self.selector);
+        let expect_specific =
+            self.selector.instance_id.is_some() || self.selector.vid_pid.is_some() || self.selector.preferred.is_some();
+        let started = Instant::now();
+        let mut attempt_num = 1u32;
+        let OpenedUsbCandidate { info, device, interface, endpoints: (event_addr, acl_in_addr, acl_out_addr) } = loop {
+            match self.open_once() {
+                Ok(found) => break found,
+                Err(last_error) => {
+                    let remaining = WINUSB_OPEN_RETRY_BUDGET.saturating_sub(started.elapsed());
+                    let retryable = last_open_failure()
+                        .as_ref()
+                        .is_some_and(|f| is_transient_winusb_open_error(f, expect_specific));
+                    if !retryable || remaining.is_zero() {
+                        return Err(last_error);
+                    }
+                    let wait = WINUSB_OPEN_RETRY_INTERVAL.min(remaining);
+                    tracing::info!(
+                        target: "hci",
+                        "USB: WinUSB interface settling after PnP swap (attempt {attempt_num}: {last_error}), retrying in {} ms",
+                        wait.as_millis()
+                    );
+                    attempt_num += 1;
+                    std::thread::sleep(wait);
+                }
+            }
         };
         set_open_failure(None);
         let (vid, pid) = (info.vendor_id(), info.product_id());
@@ -2589,5 +2643,51 @@ mod tests {
         ] {
             assert!(UsbSelector::from_arg(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn transient_winusb_open_errors_retry_while_permanent_errors_stop() {
+        let id = r"USB\VID_8087&PID_0029\1".to_string();
+        // Transient post-AssignWinUsb PnP settle failures retry when specific adapter is expected.
+        assert!(is_transient_winusb_open_error(
+            &OpenFailure::WrongDriver { instance_id: id.clone(), driver: Some("BTHUSB".into()) },
+            true
+        ));
+        assert!(!is_transient_winusb_open_error(
+            &OpenFailure::WrongDriver { instance_id: id.clone(), driver: Some("BTHUSB".into()) },
+            false
+        ));
+        assert!(is_transient_winusb_open_error(&OpenFailure::NoneFound, true));
+        assert!(!is_transient_winusb_open_error(&OpenFailure::NoneFound, false));
+
+        for code in [2u32, 5, 21, 31, 32, 50, 170, 1167] {
+            assert!(
+                is_transient_winusb_open_error(
+                    &OpenFailure::Claim { instance_id: id.clone(), refusal: OpenRefusal::Other, code: Some(code) },
+                    false
+                ),
+                "claim win32 error {code} must be treated as transient settle"
+            );
+            assert!(
+                is_transient_winusb_open_error(
+                    &OpenFailure::Open { instance_id: id.clone(), refusal: OpenRefusal::Other, code: Some(code) },
+                    false
+                ),
+                "open win32 error {code} must be treated as transient settle"
+            );
+        }
+        assert!(is_transient_winusb_open_error(
+            &OpenFailure::Open { instance_id: id.clone(), refusal: OpenRefusal::Busy, code: None },
+            false
+        ));
+        assert!(is_transient_winusb_open_error(
+            &OpenFailure::Claim { instance_id: id.clone(), refusal: OpenRefusal::NotFound, code: None },
+            false
+        ));
+        assert!(!is_transient_winusb_open_error(&OpenFailure::NoHciEndpoints { instance_id: id.clone() }, true));
+        assert!(!is_transient_winusb_open_error(
+            &OpenFailure::Claim { instance_id: id, refusal: OpenRefusal::Other, code: Some(87) },
+            true
+        ));
     }
 }

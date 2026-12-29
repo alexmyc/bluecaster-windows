@@ -114,6 +114,11 @@ pub(crate) struct Setup {
     pub firmware_adapter: Option<(u16, u16)>,
 }
 
+/// HCI Page Timeout (in 0.625 ms slots): 0x1800 = 6144 * 0.625 ms = 3.84 s
+/// (1.5x Bluetooth R2 page scan interval, 3x R1), allowing bounded multi-attempt
+/// paging retries inside the handover window without hanging for 20.48 s.
+pub(crate) const HCI_PAGE_TIMEOUT_SLOTS: u16 = 0x1800;
+
 /// Audio (major 0x04), Hi-Fi audio device (minor 0x28), audio service: an
 /// A2DP source (the A2DP sink tool has its own while on)
 pub(crate) const CLASS_OF_DEVICE: u32 = 0x200428;
@@ -912,8 +917,8 @@ impl HostApp {
             Some(file) => stack.set_link_key_store(Some(Box::new(FileLinkKeyStore::open(file)))),
             None => stack.set_link_key_store(None),
         }
-        // Page timeout ~20 s (0x8000 * 0.625 ms)
-        stack.gap_setup(CLASS_OF_DEVICE, 0x8000, &self.setup.local_name);
+        // Bounded ~3.84 s page timeout (0x1800 * 0.625 ms) so retries complete inside handover
+        stack.gap_setup(CLASS_OF_DEVICE, HCI_PAGE_TIMEOUT_SLOTS, &self.setup.local_name);
         // L2CAP before any profile: it registers with HCI for Connection
         // Complete events
         stack.l2cap_init();
